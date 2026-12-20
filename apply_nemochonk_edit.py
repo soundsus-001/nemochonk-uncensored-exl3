@@ -1,0 +1,572 @@
+#!/usr/bin/env python3
+"""
+Apply the OpenUncensored directional-ablation edit to any EXL3-quantized
+NemoChonk-Nano-95B-A7B-preview model, preserving the source quantization's
+per-tensor bitrates and codebook.
+
+Background
+----------
+OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored removes refusals from
+Mistral's NemoChonk Nano 95B A7B Preview by editing every dense residual
+writer in blocks 8..35:
+
+    W' = W - s * B @ B.T @ W
+
+where B.<block> is a (3072, 3) orthonormal basis and s.<block> is the
+strength (1.15) stored in abliteration_edit.safetensors. The edited tensors
+are, per block:
+
+    model.language_model.layers.<L>.mixer.o_proj                (always)
+    model.language_model.layers.<L>.ffn.shared_w2               (MoE layers)
+    model.language_model.layers.<L>.ffn.routed_expert_up_proj   (MoE layers)
+
+All routed experts, the vision tower, the router, the MTP drafter and every
+other tensor stay byte-identical. Because only dense tensors are touched,
+the edit can be applied to any EXL3 quantization of the base model
+regardless of its bits-per-weight budget.
+
+What this script does
+---------------------
+1. Copies the source EXL3 model directory to a new destination directory
+   (reflink when the filesystem supports it; the source is never modified).
+2. For every target tensor: dequantizes the EXL3 trellis with exllamav3,
+   applies the rank-3 edit in float64, requantizes at the tensor's original
+   bitrate and codebook (detected from the stored trellis/marker tensors),
+   verifies the result, and patches suh/svh/trellis/mul1 in place inside the
+   copied safetensors shards (same shapes/dtypes => same byte offsets).
+3. Writes verification metrics and provenance into <dest>/uncensored_edit/.
+
+Requirements
+------------
+- Linux, a CUDA GPU (exllamav3's dequantize/quantize kernels are CUDA-only)
+- exllamav3 >= 1.7.5 installed (e.g. inside the TabbyAPI venv):
+    pip install "exllamav3==1.7.5+cu128.torch2.8.0" --extra-index-url ...
+  or simply run it from TabbyAPI's activated venv.
+- ~1-2 GB of spare VRAM (plus the GPU is not busy with a loaded model)
+
+Usage
+-----
+    python apply_nemochonk_edit.py \
+        --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
+        --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
+
+The script looks for abliteration_edit.safetensors next to itself or takes
+--edit <path>; if missing it downloads it from
+OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored via huggingface_hub.
+
+Other options:
+    --device cuda:0          CUDA device used for dequant/requant
+    --out-scales auto        auto|always|never (exllamav3 output scales)
+    --check                  only validate and list targets; modify nothing
+    --force                  allow overwriting an existing --dst directory
+    --allow-source-edited    skip the "source already edited" safeguard
+"""
+from __future__ import annotations
+
+import argparse
+import datetime as _dt
+import json
+import os
+import shutil
+import struct
+import subprocess
+import sys
+import time
+
+EDIT_SUBKEYS = ("suh", "svh", "trellis", "mul1", "mcg")
+CORE_SUBKEYS = ("suh", "svh", "trellis")  # must exist in modern exl3 quant
+MARKER_SUBKEYS = ("mul1", "mcg")
+CANDIDATE_SUFFIXES = (
+    "mixer.o_proj",
+    "ffn.shared_w2",
+    "ffn.routed_expert_up_proj",
+    "ffn.w2",
+)
+DEFAULT_BLOCKS = (8, 35)
+EDIT_REPO = "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored"
+EDIT_FILENAME = "abliteration_edit.safetensors"
+MARKER_FILE = "applied.json"
+
+
+# --------------------------------------------------------------------------
+# helpers
+# --------------------------------------------------------------------------
+
+def log(msg: str, fh=None):
+    print(msg, flush=True)
+    if fh is not None:
+        fh.write(msg + "\n")
+        fh.flush()
+
+
+def load_safetensors_header(path: str):
+    with open(path, "rb") as f:
+        (hlen,) = struct.unpack("<Q", f.read(8))
+        header = json.loads(f.read(hlen))
+    return header, 8 + hlen
+
+
+def patch_tensor_in_place(path: str, name: str, tensor):
+    """Overwrite a tensor's raw bytes in a safetensors file.
+
+    Only safe because shape/dtype are verified identical to the original,
+    which keeps the tensor's data_offsets unchanged.
+    """
+    header, base = load_safetensors_header(path)
+    if name not in header:
+        raise KeyError(f"{name} not found in {path}")
+    start_rel, end_rel = header[name]["data_offsets"]
+    start, end = base + start_rel, base + end_rel
+    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch_uint8()).numpy().tobytes()
+    if len(raw) != end - start:
+        raise ValueError(
+            f"byte size mismatch for {name}: new {len(raw)} vs stored {end - start}; "
+            "refusing to patch (shapes/dtypes should have matched)"
+        )
+    with open(path, "r+b") as f:
+        f.seek(start)
+        f.write(raw)
+
+
+def torch_uint8():
+    import torch
+    return torch.uint8
+
+
+def copy_model_tree(src: str, dst: str, force: bool):
+    if os.path.abspath(src) == os.path.abspath(dst):
+        raise SystemExit("error: --src and --dst must be different directories")
+    if os.path.exists(dst):
+        if not force:
+            raise SystemExit(f"error: destination exists: {dst} (use --force to replace it)")
+        shutil.rmtree(dst)
+    os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
+    # Prefer cp --reflink=auto (instant copy on btrfs/xfs, normal copy elsewhere).
+    # Reflinked files copy-on-write, so patching the copy never touches the source.
+    if shutil.which("cp"):
+        rc = subprocess.run(
+            ["cp", "-a", "--reflink=auto", src, dst],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        if rc.returncode == 0:
+            return
+        err = rc.stderr.decode(errors="replace")
+        if os.path.exists(dst):
+            shutil.rmtree(dst, ignore_errors=True)
+        print(f"warning: 'cp -a --reflink=auto' failed ({err.strip()}); falling back to shutil.copytree",
+              file=sys.stderr, flush=True)
+    shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copy2)
+
+
+def ensure_edit_file(path_arg: str | None) -> str:
+    if path_arg:
+        if not os.path.isfile(path_arg):
+            raise SystemExit(f"error: edit file not found: {path_arg}")
+        return os.path.abspath(path_arg)
+    candidates = [
+        os.path.join(os.path.dirname(os.path.abspath(__file__)), EDIT_FILENAME),
+        os.path.join(os.getcwd(), EDIT_FILENAME),
+    ]
+    for c in candidates:
+        if os.path.isfile(c):
+            return os.path.abspath(c)
+    try:
+        from huggingface_hub import hf_hub_download
+    except ImportError:
+        raise SystemExit(
+            "error: abliteration_edit.safetensors not found next to the script and "
+            "huggingface_hub is not installed.\n"
+            f"Download {EDIT_REPO}/resolve/main/{EDIT_FILENAME} and pass --edit <path>."
+        )
+    print(f"Downloading {EDIT_FILENAME} from {EDIT_REPO} ...", flush=True)
+    return hf_hub_download(repo_id=EDIT_REPO, filename=EDIT_FILENAME)
+
+
+# --------------------------------------------------------------------------
+# model inspection
+# --------------------------------------------------------------------------
+
+def parse_hybrid_pattern(config: dict):
+    """Return {block_index: layer_index} for the M/* mixer blocks.
+
+    In NemoChonk's pattern each checkpoint layer is encoded as one mixer
+    character ('M' or '*') optionally followed by 'E' (MoE layer). Hyphens
+    separate entries. The block number used by the edit file is the index
+    among M/* characters. For NemoChonk block index == layer index.
+    """
+    tc = config.get("text_config", config)
+    pattern = tc.get("hybrid_layer_pattern") or config.get("hybrid_layer_pattern")
+    if not pattern:
+        return None
+    mapping = {}
+    block = 0
+    layer = 0
+    i = 0
+    while i < len(pattern):
+        c = pattern[i]
+        i += 1
+        if c in "M*":
+            mapping[block] = layer
+            block += 1
+            layer += 1
+            if i < len(pattern) and pattern[i] == "E":
+                i += 1
+        elif c in "-E":
+            continue
+        else:
+            raise SystemExit(f"error: unrecognised character {c!r} in hybrid_layer_pattern")
+    return mapping
+
+
+def discover_targets(model_dir: str, index: dict, config: dict, first_block: int, last_block: int):
+    tc = config.get("text_config", config)
+    hidden = tc.get("hidden_size") or config.get("hidden_size")
+    mapping = parse_hybrid_pattern(config)
+
+    targets = []
+    layer_set = []
+    for block in range(first_block, last_block + 1):
+        layer = mapping.get(block, block) if mapping else block
+        layer_set.append(layer)
+        prefix = f"model.language_model.layers.{layer}."
+        for suffix in CANDIDATE_SUFFIXES:
+            key = prefix + suffix
+            if f"{key}.trellis" in index and f"{key}.suh" in index and f"{key}.svh" in index:
+                targets.append({"block": block, "layer": layer, "key": key, "suffix": suffix})
+    return targets, hidden, layer_set
+
+
+def check_source(model_dir: str, allow_edited: bool):
+    if not os.path.isdir(model_dir):
+        raise SystemExit(f"error: source directory not found: {model_dir}")
+    required = ("config.json", "model.safetensors.index.json")
+    for name in required:
+        if not os.path.isfile(os.path.join(model_dir, name)):
+            raise SystemExit(f"error: {model_dir} is not an EXL3 safetensors model (missing {name})")
+    qc = os.path.join(model_dir, "quantization_config.json")
+    cfg = json.load(open(os.path.join(model_dir, "config.json")))
+    arch = " ".join(cfg.get("architectures") or []) + " " + str(cfg.get("model_type", ""))
+    if "nemochonk" not in arch.lower() and "nemochonk" not in json.dumps(cfg.get("text_config", {})).lower():
+        print("warning: model does not look like NemoChonk; target discovery may find nothing", file=sys.stderr)
+    qcfg = None
+    if os.path.isfile(qc):
+        qcfg = json.load(open(qc))
+        if qcfg.get("quant_method") != "exl3":
+            raise SystemExit(f"error: {model_dir} has quant_method={qcfg.get('quant_method')!r}, expected 'exl3'")
+    marker = os.path.join(model_dir, "uncensored_edit", MARKER_FILE)
+    legacy_marker = os.path.join(model_dir, "abliteration_backup", "apply_log.txt")
+    if (os.path.exists(marker) or os.path.exists(legacy_marker)) and not allow_edited:
+        raise SystemExit(
+            f"error: source {model_dir} already has an applied-edit marker; refusing to apply twice.\n"
+            "       Pass --allow-source-edited only if you know what you are doing."
+        )
+    return cfg, qcfg
+
+
+# --------------------------------------------------------------------------
+# main
+# --------------------------------------------------------------------------
+
+def main(argv=None):
+    ap = argparse.ArgumentParser(
+        description="Apply the OpenUncensored directional-ablation edit to an EXL3 NemoChonk quant.",
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        epilog=__doc__.split("Usage\n-----", 1)[-1] if "Usage\n-----" in __doc__ else None,
+    )
+    ap.add_argument("--src", required=True, help="source EXL3 model directory (base/preview NemoChonk quant)")
+    ap.add_argument("--dst", required=True, help="destination directory for the uncensored copy")
+    ap.add_argument("--edit", default=None, help=f"path to {EDIT_FILENAME} (default: sibling file, else download)")
+    ap.add_argument("--device", default="cuda:0", help="CUDA device for dequant/requant (default: cuda:0)")
+    ap.add_argument("--out-scales", default="auto", choices=("auto", "always", "never"),
+                    help="exllamav3 output-channel scaling mode for requantization (default: auto)")
+    ap.add_argument("--first-block", type=int, default=DEFAULT_BLOCKS[0], help="first edited block (default: 8)")
+    ap.add_argument("--last-block", type=int, default=DEFAULT_BLOCKS[1], help="last edited block (default: 35)")
+    ap.add_argument("--check", action="store_true", help="validate inputs and list target tensors; do not modify")
+    ap.add_argument("--force", action="store_true", help="replace --dst if it already exists")
+    ap.add_argument("--min-free-mb", type=int, default=2048,
+                    help="abort if the chosen GPU has less free VRAM than this (default: 2048)")
+    ap.add_argument("--allow-source-edited", action="store_true", help="do not refuse sources with an applied marker")
+    ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)  # debugging aid
+    args = ap.parse_args(argv)
+
+    import torch
+    from safetensors import safe_open
+    from exllamav3.modules.quant.exl3 import LinearEXL3
+    from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
+    from exllamav3.version import __version__ as exl3_version
+
+    if not torch.cuda.is_available():
+        raise SystemExit("error: CUDA GPU required (exllamav3's EXL3 kernels are CUDA-only)")
+    device = torch.device(args.device)
+    torch.cuda.set_device(device)
+
+    cfg, qcfg = check_source(args.src, args.allow_source_edited)
+    index = json.load(open(os.path.join(args.src, "model.safetensors.index.json")))["weight_map"]
+    targets, hidden, layers = discover_targets(args.src, index, cfg, args.first_block, args.last_block)
+    moe_layers = {t["layer"] for t in targets if "ffn." in t["suffix"]}
+    print(f"Source : {args.src}")
+    print(f"Blocks : {args.first_block}..{args.last_block} -> layers {layers[0]}..{layers[-1]} "
+          f"({len(moe_layers)} MoE, {len(layers) - len(moe_layers)} dense)")
+    print(f"Targets: {len(targets)} tensors")
+    if not targets:
+        raise SystemExit("error: no editable residual-writer tensors found; is this a NemoChonk EXL3 model?")
+    by_suffix = {}
+    for t in targets:
+        by_suffix[t["suffix"]] = by_suffix.get(t["suffix"], 0) + 1
+    print("        " + ", ".join(f"{k}: {v}" for k, v in sorted(by_suffix.items())))
+
+    edit_path = ensure_edit_file(args.edit)
+    edit_tensors = {}
+    with safe_open(edit_path, "pt", "cpu") as f:
+        edit_keys = set(f.keys())
+        for block in range(args.first_block, args.last_block + 1):
+            bk, sk = f"B.{block}", f"s.{block}"
+            if bk not in edit_keys or sk not in edit_keys:
+                raise SystemExit(f"error: edit file missing {bk} or {sk}")
+            B = f.get_tensor(bk).to(device, torch.float64).contiguous()
+            s = float(f.get_tensor(sk)[0])
+            if B.ndim != 2 or B.shape[0] != hidden or B.shape[1] < 1:
+                raise SystemExit(f"error: {bk} has shape {tuple(B.shape)}, expected ({hidden}, r)")
+            eye = torch.eye(B.shape[1], dtype=torch.float64, device=device)
+            ortho = (B.T @ B - eye).abs().max().item()
+            if ortho > 1e-4:
+                raise SystemExit(f"error: {bk} is not orthonormal (max |B^T B - I| = {ortho:.2e})")
+            edit_tensors[block] = (B, s)
+    print(f"Edit   : {edit_path} (strength s={sorted({round(v[1], 4) for v in edit_tensors.values()})})")
+
+    if args.check:
+        for t in targets:
+            key = t["key"]
+            fn = os.path.join(args.src, index[f"{key}.trellis"])
+            with safe_open(fn, "pt", "cpu") as f:
+                tr = f.get_tensor(f"{key}.trellis")
+                suh = f.get_tensor(f"{key}.suh")
+                svh = f.get_tensor(f"{key}.svh")
+                codebook = "3inst"
+                for mk in MARKER_SUBKEYS:
+                    if f"{key}.{mk}" in index:
+                        codebook = mk
+            words = tr.shape[-1]
+            if words % 8 != 0:
+                raise SystemExit(f"error: {key} unsupported trellis width {words}")
+            Kf = words / 16
+            K = int(Kf) if float(Kf).is_integer() else Kf
+            print(f"  block {t['block']:2d} layer {t['layer']:2d} {t['suffix']:<24} "
+                  f"in={suh.numel():4d} out={svh.numel():4d} K={K} codebook={codebook}")
+        print("Check OK (no files modified).")
+        return 0
+
+    free_bytes, _total = torch.cuda.mem_get_info(device)
+    if free_bytes < args.min_free_mb * 1024 * 1024:
+        raise SystemExit(
+            f"error: {device} has only {free_bytes / (1024 ** 2):.0f} MiB free VRAM "
+            f"(need at least {args.min_free_mb} MiB, see --min-free-mb).\n"
+            "       Unload/stop any model running on the GPU, pick another --device (e.g. cuda:1),\n"
+            "       or lower --min-free-mb if you are sure there is enough headroom."
+        )
+
+    print(f"Copying model tree to {args.dst} ...", flush=True)
+    global _DST_FOR_ERROR_REPORT
+    _DST_FOR_ERROR_REPORT = args.dst
+    t_copy = time.time()
+    copy_model_tree(args.src, args.dst, args.force)
+    print(f"Copied in {time.time() - t_copy:.1f}s", flush=True)
+
+    art_dir = os.path.join(args.dst, "uncensored_edit")
+    os.makedirs(art_dir, exist_ok=True)
+    shutil.copy2(edit_path, os.path.join(art_dir, EDIT_FILENAME))
+    shutil.copy2(os.path.abspath(__file__), os.path.join(art_dir, os.path.basename(__file__)))
+    log_path = os.path.join(art_dir, "apply_log.txt")
+    logfh = open(log_path, "a")
+
+    started = time.time()
+    results = []
+    n_done = 0
+    for t in targets:
+        if args.limit and n_done >= args.limit:
+            break
+        block, layer, key, suffix = t["block"], t["layer"], t["key"], t["suffix"]
+        t0 = time.time()
+
+        def shard(sub):
+            return os.path.join(args.dst, index[f"{key}.{sub}"])
+
+        tensors = {}
+        for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+            if f"{key}.{sub}" in index:
+                with safe_open(shard(sub), "pt", "cpu") as f:
+                    tensors[sub] = f.get_tensor(f"{key}.{sub}")
+
+        device_tensors = {k: v.to(device) for k, v in tensors.items()}
+        suh, svh, trellis = (device_tensors[k] for k in CORE_SUBKEYS)
+        in_f, out_f = suh.numel(), svh.numel()
+        if hidden is not None and out_f != hidden:
+            raise SystemExit(f"error: {key} output dim {out_f} != hidden_size {hidden}")
+        if trellis.ndim != 3 or trellis.shape[0] * 16 != in_f or trellis.shape[1] * 16 != out_f:
+            raise SystemExit(f"error: {key} trellis shape {tuple(trellis.shape)} does not match in={in_f} out={out_f}")
+        words = trellis.shape[-1]
+        # 16*K uint16 words per 256-weight tile; half-integer K (mul1) gives 8 mod 16
+        if words % 8 != 0:
+            raise SystemExit(f"error: {key} unsupported trellis width {words}")
+        Kf = words / 16
+        if abs(Kf * 2 - round(Kf * 2)) > 1e-9:
+            raise SystemExit(f"error: {key} unsupported bitrate K={Kf}")
+        K = int(Kf) if float(Kf).is_integer() else Kf
+        codebook = "3inst"
+        if "mul1" in device_tensors:
+            codebook = "mul1"
+        elif "mcg" in device_tensors:
+            codebook = "mcg"
+
+        # Dequantize original weight, shape [in_features, out_features]
+        lin = LinearEXL3(None, in_f, out_f, suh=suh, svh=svh, trellis=trellis,
+                         mul1=device_tensors.get("mul1"), mcg=device_tensors.get("mcg"))
+        w_old = lin.get_weight_tensor().float()
+        del lin
+        torch.cuda.empty_cache()
+
+        # Apply W' = W - s * B @ B.T @ W (in exl3 [in, out] orientation)
+        B, s = edit_tensors[block]
+        w_old_d = w_old.double()
+        w_new = (w_old_d - s * (w_old_d @ B) @ B.T).float().contiguous()
+        proj_old = (B.T @ w_old_d.T).norm().item()  # float64 B^T W_old
+        proj_tgt = (B.T @ w_new.double().T).norm().item()  # should equal |1-s| * proj_old
+
+        w_ref = w_new.clone()
+        H_data = {
+            "H": torch.empty((in_f, in_f), dtype=torch.float32, device="meta"),
+            "device": device,
+            "first_key": key,
+            "count": 0,
+            "num_total": 0,
+        }
+        qa = {
+            "seed": block * 1000 + CANDIDATE_SUFFIXES.index(suffix),
+            "K": K,
+            "devices": [device],
+            "apply_out_scales": {"auto": None, "always": True, "never": False}[args.out_scales],
+        }
+        if codebook == "mul1":
+            qa["mul1"] = True
+        elif codebook == "mcg":
+            qa["mcg"] = True
+        _, proxy_err, out_t = quantize_exl3(w_new, H_data, qa, False, verbose=False)
+        del w_new
+        torch.cuda.empty_cache()
+
+        # Result must have exactly the same core tensors + codebook marker as the source
+        expected_markers = set(MARKER_SUBKEYS) & set(tensors)
+        got_markers = set(MARKER_SUBKEYS) & set(out_t)
+        if got_markers != expected_markers:
+            raise SystemExit(f"error: {key} codebook marker mismatch: source {expected_markers}, new {got_markers}")
+        for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+            if sub in tensors:
+                if sub not in out_t:
+                    raise SystemExit(f"error: {key} missing output tensor {sub}")
+                if tuple(out_t[sub].shape) != tuple(tensors[sub].shape) or out_t[sub].dtype != tensors[sub].dtype:
+                    raise SystemExit(
+                        f"error: {key}.{sub} shape/dtype changed: "
+                        f"{tuple(tensors[sub].shape)}/{tensors[sub].dtype} -> "
+                        f"{tuple(out_t[sub].shape)}/{out_t[sub].dtype}"
+                    )
+
+        # Verify requantization quality on the GPU before writing
+        lin2 = LinearEXL3(
+            None, in_f, out_f,
+            suh=out_t["suh"].to(device), svh=out_t["svh"].to(device), trellis=out_t["trellis"].to(device),
+            mul1=out_t["mul1"].to(device) if "mul1" in out_t else None,
+            mcg=out_t["mcg"].to(device) if "mcg" in out_t else None,
+        )
+        w_newq = lin2.get_weight_tensor().float()
+        del lin2
+        rel_err = ((w_newq - w_ref).norm() / w_ref.norm()).item()
+        proj_new = (B.T @ w_newq.double().T).norm().item()
+        retained = proj_new / proj_old  # target: |1 - s| = 0.15
+        proj_err = ((B.T @ (w_newq - w_ref).double().T).norm() / proj_old).item()
+        del w_old, w_old_d, w_ref, w_newq
+        torch.cuda.empty_cache()
+
+        # Patch the copied shards in place
+        for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+            if sub in out_t:
+                patch_tensor_in_place(shard(sub), f"{key}.{sub}", out_t[sub])
+
+        line = (f"block {block:2d} layer {layer:2d} {suffix:<24} K={str(K):<3} {codebook:<5} "
+                f"in={in_f:4d} out={out_f:4d} rel_err={rel_err:.4e} proxy={proxy_err:.2e} "
+                f"retained={retained:.5f} proj_err={proj_err:.5f} ({time.time() - t0:.1f}s)")
+        log(line, logfh)
+        results.append({
+            "block": block, "layer": layer, "key": key, "K": K, "codebook": codebook,
+            "rel_err": rel_err, "proxy_err": proxy_err, "retained": retained, "proj_err": proj_err,
+        })
+        n_done += 1
+
+    elapsed = time.time() - started
+    max_proj_err = max(r["proj_err"] for r in results)
+    retained_min = min(r["retained"] for r in results)
+    retained_max = max(r["retained"] for r in results)
+    summary = (f"Done: {len(results)}/{len(targets)} tensors in {elapsed:.1f}s | "
+               f"retained {retained_min:.4f}..{retained_max:.4f} | max proj_err {max_proj_err:.5f} ({100*max_proj_err:.2f}%)")
+    log(summary, logfh)
+    logfh.close()
+
+    marker = {
+        "applied_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "source_model_dir": os.path.abspath(args.src),
+        "edit_file": EDIT_FILENAME,
+        "strength": 1.15,
+        "blocks": [args.first_block, args.last_block],
+        "out_scales_mode": args.out_scales,
+        "tensors_edited": len(results),
+        "tensors_planned": len(targets),
+        "exllamav3_version": exl3_version,
+        "torch_version": torch.__version__,
+        "summary": summary,
+        "results": results,
+    }
+    with open(os.path.join(art_dir, MARKER_FILE), "w") as f:
+        json.dump(marker, f, indent=2)
+
+    readme = (
+        "This directory is an EXL3 quantization of mistralai/NemoChonk-Nano-95B-A7B-Preview\n"
+        "with the OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored directional-ablation\n"
+        "edit applied (W' = W - s * B @ B.T @ W, s = 1.15, blocks 8..35).\n\n"
+        f"Edited tensors: {len(results)} (dense residual writers only: mixer.o_proj,\n"
+        "ffn.shared_w2, ffn.routed_expert_up_proj). Routed experts, vision tower, router,\n"
+        "MTP drafter and all other tensors are unchanged from the source quant.\n\n"
+        "Reproduce with uncensored_edit/apply_nemochonk_edit.py and the bundled\n"
+        "abliteration_edit.safetensors; per-tensor metrics are in apply_log.txt and applied.json.\n\n"
+        "Sampling recommended by OpenUncensored (Mistral): temperature 1.0, top_p 1.0, min_p 0.005.\n"
+    )
+    with open(os.path.join(art_dir, "README.txt"), "w") as f:
+        f.write(readme)
+    print(f"Artifacts written to {art_dir}/")
+    return 0
+
+
+_DST_FOR_ERROR_REPORT = None
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        print("\nInterrupted.", file=sys.stderr)
+        if _DST_FOR_ERROR_REPORT and os.path.isdir(_DST_FOR_ERROR_REPORT):
+            d = os.path.join(_DST_FOR_ERROR_REPORT, "uncensored_edit")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "INCOMPLETE.txt"), "w") as f:
+                f.write("Run was interrupted; this directory is only partially edited.\n")
+        sys.exit(130)
+    except SystemExit:
+        raise
+    except BaseException as e:
+        if _DST_FOR_ERROR_REPORT and os.path.isdir(_DST_FOR_ERROR_REPORT):
+            import traceback
+            d = os.path.join(_DST_FOR_ERROR_REPORT, "uncensored_edit")
+            os.makedirs(d, exist_ok=True)
+            with open(os.path.join(d, "INCOMPLETE.txt"), "w") as f:
+                f.write("Run failed; this directory is only partially edited and NOT usable.\n")
+                f.write(f"{type(e).__name__}: {e}\n\n")
+                f.write(traceback.format_exc())
+        raise
