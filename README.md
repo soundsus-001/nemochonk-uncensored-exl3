@@ -4,7 +4,9 @@
 (from `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`) to **any EXL3
 quantization** of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, keeping that
 quant's own bitrates/codebook and leaving everything else byte-identical. It
-can also **undo** the edit (`--undo`) on a quantized uncensored model.
+also saves a ~412 MiB raw backup of the original edited tensors, so `--undo`
+can later restore the model **bit-for-bit** to the original source quant
+(without a GPU).
 
 It needs `abliteration_edit.safetensors` (the ~1 MB `B.<block>`/`s.<block>`
 basis file). It looks for that file next to the script first, and only
@@ -13,16 +15,19 @@ downloads it from Hugging Face if it is missing. To share, send this folder
 
 ## Requirements
 
-- Linux, one CUDA GPU with **~2 GB free VRAM** (stop/unload any model running
-  on that GPU first, or use `--device cuda:1`).
-- Python with **exllamav3 >= 1.7.5** and PyTorch (CUDA). The easiest way is
+- **Apply / approximate undo:** Linux, one CUDA GPU with **~2 GB free VRAM**
+  (stop/unload any model running on that GPU first, or use `--device cuda:1`),
+  and Python with **exllamav3 >= 1.7.5** + PyTorch (CUDA). The easiest way is
   to run it with the Python from an existing TabbyAPI venv:
   ```bash
   cd /path/to/tabbyAPI
   source venv/bin/activate
   ```
-  (or install the matching `exllamav3` wheel into any venv).
-- `safetensors` + `huggingface_hub` (already installed in TabbyAPI's venv).
+  (or install the matching `exllamav3` wheel into any venv). `safetensors` +
+  `huggingface_hub` are already installed in TabbyAPI's venv.
+- **Bit-exact undo (`--undo` with backup) and `--backup-only`:** pure Python,
+  no GPU or exllamav3 needed. Just needs the `uncensored_edit/` backup files
+  next to the edited model.
 
 ## Usage
 
@@ -33,52 +38,75 @@ python apply_nemochonk_edit.py \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
   --check
 
-# 2. Apply the edit (copies the model tree first; the source is never modified)
+# 2. Apply the edit (copies the model tree first; source never modified).
+#    Also writes original_tensors.{bin,json} (~412 MiB) for exact undo.
 python apply_nemochonk_edit.py \
   --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 
-# 3. Undo the edit on a quantized uncensored model (approximate restore)
+# 3. Undo the edit -> bit-for-bit identical to the original source quant
+#    (uses the backup; ~5 s, no GPU)
 python apply_nemochonk_edit.py --undo \
   --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Restored-<quant>-exl3
+
+# Optional: attach the exact-undo backup to an edited model made by an old run
+python apply_nemochonk_edit.py --backup-only \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
+  --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 ```
 
-Takes ~1 minute on an RTX 4060 Ti (72 tensors, ~1 s each; the model copy is
-instant on filesystems with reflink support, otherwise it copies ~50 GB).
+Apply takes ~1 minute on an RTX 4060 Ti (72 tensors, ~1 s each; the model copy
+is instant on filesystems with reflink support, otherwise it copies ~50 GB).
+Exact undo only patches the saved raw bytes (~432 MB) and takes ~5 s.
 
 ### Options
 
 | option | meaning |
 |---|---|
-| `--undo` | reverse a previously applied edit (approximate; expects an edited source) |
+| `--undo` | reverse the edit; bit-exact if the backup is present, else approximate fallback |
+| `--exact` | with `--undo`: require the backup (error instead of approximate fallback) |
+| `--no-save-original` | apply: don't save the ~412 MiB exact-undo backup |
+| `--backup-only` | create the exact-undo backup in edited model `--dst` from original base `--src` (no GPU, no weight changes) |
 | `--edit PATH` | use a specific `abliteration_edit.safetensors` (default: bundled / cwd / HF download) |
 | `--device cuda:N` | GPU used for dequant/requant (default `cuda:0`) |
 | `--min-free-mb N` | abort if the GPU has less than N MiB free (default 2048) |
 | `--out-scales auto\|always\|never` | exllamav3 output-channel scaling for the requantization (default `auto`) |
 | `--first-block / --last-block` | block range to edit (default 8..35, as in the reference edit) |
-| `--check` | only validate and print the target list + bitrates; modifies nothing |
+| `--check` | only validate/print targets and whether exact undo is available; modifies nothing |
 | `--force` | replace `--dst` if it exists |
 | `--allow-source-edited` | bypass the source-state safeguard (apply to an already-edited source, or undo an unmarked one) |
 
 ### Undo (`--undo`)
 
-The edit is inverted exactly on unquantized weights:
+**Exact bit-for-bit (`uncensored_edit/original_tensors.{bin,json}` present):**
+the apply step stores the raw original bytes of all 72 edited tensors (288
+pieces: `suh`/`svh`/`trellis`/`mul1`, 431,733,024 bytes = 411.7 MiB) with a
+per-piece SHA-256 manifest. `--undo` copies the model tree, verifies every
+piece and writes those exact bytes back into the copied shards. Every other
+tensor was already untouched, so all seven `.safetensors` shards come out
+**byte-identical to the original source quant** (verified: `cmp` on all
+shards = identical). No GPU/exllamav3 required. The destination's backup and
+applied-edit marker are removed, and only undo provenance remains, so the
+restored model can be edited again. Note: extra non-weight provenance files
+(e.g. `uncensored_edit/`) still exist in the restored directory.
+
+**Approximate fallback (no backup):** invert the transform on dequantized
+weights:
 
 ```
 W = W' + s/(1-s) * B @ B.T @ W'
 ```
 
 With `s = 1.15`, the edited 3-dimensional subspace is scaled by
-`1/(1-s) = -6.667`, which amplifies quantization error in those directions.
-The result is a valid quantized base-like model (test run: restored projection
-0.998–1.000 of the original; weight error vs the original quant ~0.7% for
-8 bpw tensors and ~3% for 6 bpw `shared_w2`), but it is **not bit-exact** and
-is slightly noisier than the source quant. If you still have the original
-base quant, use that directly. `--undo` requires an applied-edit marker on the
-source (`uncensored_edit/applied.json` or legacy
-`abliteration_backup/apply_log.txt`); the restored destination is left
-unmarked so the edit can be applied to it again.
+`1/(1-s) = -6.667`, amplifying quantization error in those directions. This
+gives a valid base-like model (restored projection 0.998–1.000 of original;
+weight error vs original quant ~0.7% for 8 bpw, ~3% for 6 bpw `shared_w2`),
+but it is **not bit-exact**. Pass `--exact` to refuse this fallback.
+
+`--undo` expects an applied-edit marker on the source
+(`uncensored_edit/applied.json` or legacy
+`abliteration_backup/apply_log.txt`); override with `--allow-source-edited`.
 
 ## What it changes
 
@@ -96,14 +124,17 @@ embeddings and every other tensor are copied through untouched.
 
 For each target tensor the script:
 
-1. Reads the stored `suh`, `svh`, `trellis`, and the codebook marker
+1. Saves the exact original bytes of `suh`, `svh`, `trellis` and the codebook
+   marker into `original_tensors.bin` + `original_tensors.json` (SHA-256 per
+   piece) so `--undo` can restore the source bit-for-bit.
+2. Reads the stored `suh`, `svh`, `trellis`, and the codebook marker
    (`mul1` / `mcg`, or default 3inst) from the EXL3 shard.
-2. Dequantizes it with exllamav3 (auto-detects the tensor's bitrate `K`
+3. Dequantizes it with exllamav3 (auto-detects the tensor's bitrate `K`
    from the trellis width — integer or half-integer, any bpw from 1 to 8).
-3. Applies the edit in float64.
-4. Requantizes at the **same `K`, codebook and output dims** using
+4. Applies the edit in float64.
+5. Requantizes at the **same `K`, codebook and output dims** using
    exllamav3's uncalibrated fallback quantizer.
-5. Verifies the requantized tensor and writes `suh/svh/trellis/mul1` back in
+6. Verifies the requantized tensor and writes `suh/svh/trellis/mul1` back in
    place (shapes/dtypes are identical, so safetensors byte offsets do not
    change).
 
@@ -118,12 +149,15 @@ OpenUncensored quant reports ≤ 1.9%).
 
 - `apply_log.txt` / `applied.json` (apply) or `undo_log.txt` / `undone.json` (undo)
   — per-tensor metrics and machine-readable summary + versions
+- `original_tensors.bin` + `original_tensors.json` (apply, exact-undo backup)
+  — raw original bytes + offsets/shapes/SHA-256 for all edited tensor pieces
+  (~412 MiB; omit with `--no-save-original`)
 - `abliteration_edit.safetensors` — edit file used
 - `apply_nemochonk_edit.py` — script used
 - `README.txt` — short note about what the directory is
 
-For undo, the destination's copied applied-edit marker is removed and only the
-undo artifacts remain, so a restored model can be edited again.
+For undo, the destination's copied applied-edit marker and backup are removed
+and only the undo artifacts remain, so a restored model can be edited again.
 
 ## Using the result
 

@@ -28,15 +28,26 @@ turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 on Hugging Face).
 
 Undo (--undo)
 -------------
-The transform is inverted exactly on unquantized weights:
+Two modes:
 
-    W = W' + s/(1-s) * B @ B.T @ W'
+1. Bit-exact (automatic when the original-tensor backup exists in
+   <src>/uncensored_edit/original_tensors.{bin,json}):
+   The script restores the exact original bytes of the 72 edited tensors
+   (288 raw pieces: suh/svh/trellis/mul1) from the backup, verifying each
+   SHA-256. All other tensors were already untouched, so every safetensors
+   shard ends up byte-for-byte identical to the original source quant.
+   This path needs no GPU. Applying the edit saves this backup by default
+   (~412 MiB: original_tensors.bin + original_tensors.json); for an edited
+   model created by an older version, attach it with --backup-only.
 
-so a quantized uncensored model can be converted back towards the base
-model ("un-abliterated"). With s = 1.15 the edit subspace is scaled by
-1/(1-s) = -6.667, which amplifies the quantization error in those 3
-directions. The result is an approximation, not a bit-exact copy of the
-original quant: if you still have the source quant, use that instead.
+2. Approximate fallback (no backup present): invert the transform on
+   dequantized weights:
+       W = W' + s/(1-s) * B @ B.T @ W'
+   With s = 1.15 the edit subspace is scaled by 1/(1-s) = -6.667, which
+   amplifies quantization error in those 3 directions. This produces a
+   valid base-like model but is NOT bit-exact. Use --exact to refuse this
+   fallback and require the backup.
+
 --undo expects a model carrying the applied-edit marker (or pass
 --allow-source-edited to force it on an unmarked model).
 
@@ -45,39 +56,49 @@ What this script does
 1. Copies the source EXL3 model directory to a new destination directory
    (reflink when the filesystem supports it; the source is never modified).
 2. For every target tensor: dequantizes the EXL3 trellis with exllamav3,
-   applies the rank-3 edit (or its inverse with --undo) in float64,
-   requantizes at the tensor's original bitrate and codebook (detected from
-   the stored trellis/marker tensors), verifies the result, and patches
-   suh/svh/trellis/mul1 in place inside the copied safetensors shards (same
-   shapes/dtypes => same byte offsets).
+   applies the rank-3 edit in float64, requantizes at the tensor's original
+   bitrate and codebook (detected from the stored trellis/marker tensors),
+   verifies the result, and patches suh/svh/trellis/mul1 in place inside the
+   copied safetensors shards (same shapes/dtypes => same byte offsets).
+   Before patching, the exact original bytes of those tensors are saved in
+   original_tensors.bin + original_tensors.json for bit-exact undo.
 3. Writes verification metrics and provenance into <dest>/uncensored_edit/.
 
 Requirements
 ------------
-- Linux, a CUDA GPU (exllamav3's dequantize/quantize kernels are CUDA-only)
-- exllamav3 >= 1.7.5 installed (e.g. inside the TabbyAPI venv):
-    pip install "exllamav3==1.7.5+cu128.torch2.8.0" --extra-index-url ...
-  or simply run it from TabbyAPI's activated venv.
-- ~1-2 GB of spare VRAM (plus the GPU is not busy with a loaded model)
+- Applying / approximate undo: Linux, a CUDA GPU with ~1-2 GB free VRAM
+  (exllamav3's dequantize/quantize kernels are CUDA-only) and
+  exllamav3 >= 1.7.5 installed (e.g. inside the TabbyAPI venv). No model
+  should be loaded on that GPU.
+- Bit-exact undo (backup present) and --backup-only: pure Python, no GPU
+  and no exllamav3 needed.
 
 Usage
 -----
-    # apply the uncensoring edit
+    # apply the uncensoring edit (saves exact-undo backup, ~412 MiB)
     python apply_nemochonk_edit.py \
         --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
         --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 
-    # undo the edit on a quantized uncensored model (approximate restore)
+    # bit-exact undo (uses the backup saved during apply)
     python apply_nemochonk_edit.py --undo \
         --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
         --dst /path/to/NemoChonk-Nano-95B-A7B-Restored-<quant>-exl3
+
+    # attach an exact-undo backup to an edited model created by an older run
+    python apply_nemochonk_edit.py --backup-only \
+        --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
+        --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 
 The script looks for abliteration_edit.safetensors next to itself or takes
 --edit <path>; if missing it downloads it from
 OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored via huggingface_hub.
 
 Other options:
-    --undo                   reverse the edit instead of applying it
+    --undo                   reverse the edit (exact with backup, else approximate)
+    --exact                  require the backup for --undo (error if missing)
+    --no-save-original       apply: skip saving the exact-undo backup
+    --backup-only            create original-tensor backup in --dst from base --src
     --device cuda:0          CUDA device used for dequant/requant
     --out-scales auto        auto|always|never (exllamav3 output scales)
     --check                  only validate and list targets; modify nothing
@@ -88,6 +109,7 @@ from __future__ import annotations
 
 import argparse
 import datetime as _dt
+import hashlib
 import json
 import os
 import shutil
@@ -109,6 +131,9 @@ DEFAULT_BLOCKS = (8, 35)
 EDIT_REPO = "OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored"
 EDIT_FILENAME = "abliteration_edit.safetensors"
 MARKER_FILE = "applied.json"
+ORIGINAL_BIN = "original_tensors.bin"
+ORIGINAL_MANIFEST = "original_tensors.json"
+BACKUP_FORMAT = "nemochonk-original-tensors-v1"
 
 
 # --------------------------------------------------------------------------
@@ -129,18 +154,12 @@ def load_safetensors_header(path: str):
     return header, 8 + hlen
 
 
-def patch_tensor_in_place(path: str, name: str, tensor):
-    """Overwrite a tensor's raw bytes in a safetensors file.
-
-    Only safe because shape/dtype are verified identical to the original,
-    which keeps the tensor's data_offsets unchanged.
-    """
+def patch_tensor_bytes_in_place(path: str, name: str, raw: bytes):
     header, base = load_safetensors_header(path)
     if name not in header:
         raise KeyError(f"{name} not found in {path}")
     start_rel, end_rel = header[name]["data_offsets"]
     start, end = base + start_rel, base + end_rel
-    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch_uint8()).numpy().tobytes()
     if len(raw) != end - start:
         raise ValueError(
             f"byte size mismatch for {name}: new {len(raw)} vs stored {end - start}; "
@@ -149,6 +168,35 @@ def patch_tensor_in_place(path: str, name: str, tensor):
     with open(path, "r+b") as f:
         f.seek(start)
         f.write(raw)
+
+
+def read_tensor_raw(path: str, name: str, header_cache=None):
+    """Return the exact stored bytes of one tensor in a safetensors file."""
+    if header_cache is not None and path in header_cache:
+        header, base = header_cache[path]
+    else:
+        header, base = load_safetensors_header(path)
+        if header_cache is not None:
+            header_cache[path] = (header, base)
+    if name not in header:
+        raise KeyError(f"{name} not found in {path}")
+    start_rel, end_rel = header[name]["data_offsets"]
+    with open(path, "rb") as f:
+        f.seek(base + start_rel)
+        raw = f.read(end_rel - start_rel)
+    if len(raw) != end_rel - start_rel:
+        raise IOError(f"short read for {name} in {path}")
+    return raw
+
+
+def patch_tensor_in_place(path: str, name: str, tensor):
+    """Overwrite a tensor's raw bytes in a safetensors file.
+
+    Only safe because shape/dtype are verified identical to the original,
+    which keeps the tensor's data_offsets unchanged.
+    """
+    raw = tensor.detach().cpu().contiguous().reshape(-1).view(torch_uint8()).numpy().tobytes()
+    patch_tensor_bytes_in_place(path, name, raw)
 
 
 def torch_uint8():
@@ -259,6 +307,205 @@ def discover_targets(model_dir: str, index: dict, config: dict, first_block: int
     return targets, hidden, layer_set
 
 
+# --------------------------------------------------------------------------
+# original-tensor backup (for bit-exact undo)
+# --------------------------------------------------------------------------
+
+def build_original_backup(art_dir: str, base_dir: str, index: dict, targets):
+    """Save the exact original bytes of all edited tensors into art_dir.
+
+    The backup is a raw blob (original_tensors.bin) plus a JSON manifest with
+    offsets/lengths/dtypes/SHA-256 per tensor, so undo can restore the exact
+    source bytes instead of inverting a lossy requantization.
+    """
+    os.makedirs(art_dir, exist_ok=True)
+    bin_path = os.path.join(art_dir, ORIGINAL_BIN)
+    manifest_path = os.path.join(art_dir, ORIGINAL_MANIFEST)
+    tmp_bin = bin_path + ".tmp"
+    header_cache = {}
+    entries = {}
+    offset = 0
+    with open(tmp_bin, "wb") as f:
+        for t in targets:
+            key = t["key"]
+            for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+                name = f"{key}.{sub}"
+                if name not in index:
+                    continue
+                shard_path = os.path.join(base_dir, index[name])
+                header, _base = (header_cache.get(shard_path)
+                                 or load_safetensors_header(shard_path))
+                header_cache[shard_path] = (header, _base)
+                info = header[name]
+                raw = read_tensor_raw(shard_path, name, header_cache)
+                if len(raw) != info["data_offsets"][1] - info["data_offsets"][0]:
+                    raise IOError(f"unexpected length for {name}")
+                entries[name] = {
+                    "offset": offset,
+                    "length": len(raw),
+                    "dtype": info["dtype"],
+                    "shape": info["shape"],
+                    "sha256": hashlib.sha256(raw).hexdigest(),
+                }
+                f.write(raw)
+                offset += len(raw)
+    manifest = {
+        "format": BACKUP_FORMAT,
+        "created_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "source_model_dir": os.path.abspath(base_dir),
+        "size": offset,
+        "entry_count": len(entries),
+        "entries": entries,
+    }
+    tmp_manifest = manifest_path + ".tmp"
+    with open(tmp_manifest, "w") as f:
+        json.dump(manifest, f, indent=1)
+    os.replace(tmp_bin, bin_path)
+    os.replace(tmp_manifest, manifest_path)
+    return manifest
+
+
+def load_original_backup(model_dir: str):
+    art_dir = os.path.join(model_dir, "uncensored_edit")
+    manifest_path = os.path.join(art_dir, ORIGINAL_MANIFEST)
+    bin_path = os.path.join(art_dir, ORIGINAL_BIN)
+    if not (os.path.isfile(manifest_path) and os.path.isfile(bin_path)):
+        return None
+    try:
+        manifest = json.load(open(manifest_path))
+    except Exception as e:
+        raise SystemExit(f"error: cannot read {manifest_path}: {e}")
+    if manifest.get("format") != BACKUP_FORMAT:
+        raise SystemExit(f"error: unsupported original backup format in {manifest_path}: "
+                         f"{manifest.get('format')!r}")
+    size = os.path.getsize(bin_path)
+    if size != manifest.get("size"):
+        raise SystemExit(f"error: original backup size mismatch: {bin_path} is {size} bytes, "
+                         f"manifest says {manifest.get('size')}")
+    return manifest, bin_path
+
+
+def run_exact_undo(args, index, targets, manifest, bin_path):
+    """Bit-exact undo: restore the raw tensor bytes from original backup."""
+    entries = manifest["entries"]
+    expected = set()
+    for t in targets:
+        for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+            name = f"{t['key']}.{sub}"
+            if name in index:
+                expected.add(name)
+    missing = sorted(expected - set(entries))
+    if missing:
+        raise SystemExit(
+            f"error: original backup is incomplete ({len(missing)} missing entries, e.g. {missing[0]}).\n"
+            "       Rebuild it with --backup-only from the original base quant."
+        )
+
+    print(f"Backup : {len(entries)} raw tensor pieces ({manifest['size'] / (1024 ** 2):.1f} MiB) "
+          f"-> exact bit-for-bit restore")
+    print(f"Copying model tree to {args.dst} ...", flush=True)
+    global _DST_FOR_ERROR_REPORT
+    _DST_FOR_ERROR_REPORT = args.dst
+    t_copy = time.time()
+    copy_model_tree(args.src, args.dst, args.force)
+    print(f"Copied in {time.time() - t_copy:.1f}s", flush=True)
+
+    art_dir = os.path.join(args.dst, "uncensored_edit")
+    if os.path.isdir(art_dir):
+        shutil.rmtree(art_dir)
+    legacy_dir = os.path.join(args.dst, "abliteration_backup")
+    legacy_marker = os.path.join(legacy_dir, "apply_log.txt")
+    if os.path.exists(legacy_marker):
+        os.remove(legacy_marker)
+    if os.path.isdir(legacy_dir) and not os.listdir(legacy_dir):
+        os.rmdir(legacy_dir)
+    os.makedirs(art_dir, exist_ok=True)
+
+    started = time.time()
+    results = []
+    log_lines = []
+    total_bytes = 0
+    with open(bin_path, "rb") as bf:
+        for t in targets:
+            block, layer, key, suffix = t["block"], t["layer"], t["key"], t["suffix"]
+            t0 = time.time()
+            sub_hashes = {}
+            pieces = 0
+            tensor_bytes = 0
+            for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+                name = f"{key}.{sub}"
+                if name not in index:
+                    continue
+                info = entries[name]
+                bf.seek(info["offset"])
+                raw = bf.read(info["length"])
+                if len(raw) != info["length"]:
+                    raise SystemExit(f"error: short read in {bin_path} for {name}")
+                sha = hashlib.sha256(raw).hexdigest()
+                if sha != info["sha256"]:
+                    raise SystemExit(f"error: backup checksum mismatch for {name}")
+                shard_path = os.path.join(args.dst, index[name])
+                patch_tensor_bytes_in_place(shard_path, name, raw)
+                sub_hashes[sub] = sha
+                pieces += 1
+                tensor_bytes += len(raw)
+                total_bytes += len(raw)
+            line = (f"exact block {block:2d} layer {layer:2d} {suffix:<24} "
+                    f"pieces={pieces} bytes={tensor_bytes} sha256={sub_hashes.get('trellis','')[:16]}... "
+                    f"({time.time() - t0:.1f}s)")
+            log_lines.append(line)
+            print(line, flush=True)
+            results.append({
+                "block": block, "layer": layer, "key": key, "suffix": suffix,
+                "pieces": pieces, "bytes": tensor_bytes, "sha256": sub_hashes,
+            })
+
+    elapsed = time.time() - started
+    summary = (f"Exact undo: {len(results)}/{len(targets)} tensors, {len(expected)} raw pieces, "
+               f"{total_bytes} bytes restored in {elapsed:.1f}s | bit-for-bit original bytes")
+    print(summary, flush=True)
+    with open(os.path.join(art_dir, "undo_log.txt"), "w") as f:
+        f.write("\n".join(log_lines + [summary]) + "\n")
+
+    edit_src = args.edit
+    if not edit_src:
+        for c in (os.path.join(os.path.dirname(os.path.abspath(__file__)), EDIT_FILENAME),
+                  os.path.join(os.getcwd(), EDIT_FILENAME)):
+            if os.path.isfile(c):
+                edit_src = c
+                break
+    if edit_src and os.path.isfile(edit_src):
+        shutil.copy2(edit_src, os.path.join(art_dir, EDIT_FILENAME))
+    shutil.copy2(os.path.abspath(__file__), os.path.join(art_dir, os.path.basename(__file__)))
+
+    marker = {
+        "operation": "undo-exact",
+        "undone_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "source_model_dir": os.path.abspath(args.src),
+        "exact": True,
+        "backup_format": BACKUP_FORMAT,
+        "tensors_edited": len(results),
+        "tensors_planned": len(targets),
+        "raw_pieces_restored": len(expected),
+        "bytes_restored": total_bytes,
+        "summary": summary,
+        "results": results,
+    }
+    with open(os.path.join(art_dir, "undone.json"), "w") as f:
+        json.dump(marker, f, indent=1)
+    with open(os.path.join(art_dir, "README.txt"), "w") as f:
+        f.write(
+            "This directory is a bit-for-bit restoration of the original source EXL3\n"
+            "quantization. All edited tensors (the 72 dense residual writers) were restored\n"
+            "from uncensored_edit/original_tensors.{bin,json} (raw original bytes + SHA-256\n"
+            "manifest), so the restored safetensors shards are byte-identical to the original\n"
+            "base quant; all other tensors were already copied through unchanged.\n\n"
+            "Per-tensor checksums are in undo_log.txt and undone.json.\n"
+        )
+    print(f"Artifacts written to {art_dir}/")
+    return 0
+
+
 def check_source(model_dir: str, allow_edited: bool, undo: bool = False):
     if not os.path.isdir(model_dir):
         raise SystemExit(f"error: source directory not found: {model_dir}")
@@ -312,7 +559,14 @@ def main(argv=None):
     ap.add_argument("--src", required=True, help="source EXL3 model directory")
     ap.add_argument("--dst", required=True, help="destination directory for the edited/restored copy")
     ap.add_argument("--undo", action="store_true",
-                    help="undo a previously applied edit (approximate restore; expects an edited source)")
+                    help="undo a previously applied edit (bit-exact if original backup is present, else approximate)")
+    ap.add_argument("--exact", action="store_true",
+                    help="with --undo: require the original-tensor backup (bit-exact); error if it is missing")
+    ap.add_argument("--no-save-original", action="store_true",
+                    help="apply: do not save the raw original tensors needed for bit-exact undo (~430 MiB)")
+    ap.add_argument("--backup-only", action="store_true",
+                    help="create original-tensor backup in edited model --dst from original base --src "
+                         "(no GPU, no weight changes)")
     ap.add_argument("--edit", default=None, help=f"path to {EDIT_FILENAME} (default: sibling file, else download)")
     ap.add_argument("--device", default="cuda:0", help="CUDA device for dequant/requant (default: cuda:0)")
     ap.add_argument("--out-scales", default="auto", choices=("auto", "always", "never"),
@@ -328,22 +582,45 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)  # debugging aid
     args = ap.parse_args(argv)
 
-    import torch
-    from safetensors import safe_open
-    from exllamav3.modules.quant.exl3 import LinearEXL3
-    from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
-    from exllamav3.version import __version__ as exl3_version
-
-    if not torch.cuda.is_available():
-        raise SystemExit("error: CUDA GPU required (exllamav3's EXL3 kernels are CUDA-only)")
-    device = torch.device(args.device)
-    torch.cuda.set_device(device)
+    if args.backup_only:
+        base, edited = args.src, args.dst
+        for name in ("config.json", "model.safetensors.index.json"):
+            if not os.path.isfile(os.path.join(base, name)):
+                raise SystemExit(f"error: base model {base} is missing {name}")
+        edited_index_path = os.path.join(edited, "model.safetensors.index.json")
+        if not os.path.isfile(edited_index_path):
+            raise SystemExit(f"error: edited model {edited} is missing model.safetensors.index.json")
+        cfg = json.load(open(os.path.join(base, "config.json")))
+        index = json.load(open(os.path.join(base, "model.safetensors.index.json")))["weight_map"]
+        targets, _hidden, _layers = discover_targets(base, index, cfg, args.first_block, args.last_block)
+        if not targets:
+            raise SystemExit("error: no editable residual-writer tensors found in --src")
+        edited_index = json.load(open(edited_index_path))["weight_map"]
+        missing = []
+        for t in targets:
+            for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+                name = f"{t['key']}.{sub}"
+                if name in index and name not in edited_index:
+                    missing.append(name)
+        if missing:
+            raise SystemExit(f"error: edited model is missing target tensor {missing[0]} (key/shard layout mismatch)")
+        art_dir = os.path.join(edited, "uncensored_edit")
+        os.makedirs(art_dir, exist_ok=True)
+        manifest = build_original_backup(art_dir, base, index, targets)
+        print(f"Original backup written to {art_dir}/: {manifest['entry_count']} pieces, "
+              f"{manifest['size'] / (1024 ** 2):.1f} MiB ({manifest['size']} bytes).", flush=True)
+        print("Exact undo from this edited model is now available with --undo.")
+        return 0
 
     cfg, qcfg = check_source(args.src, args.allow_source_edited, undo=args.undo)
     index = json.load(open(os.path.join(args.src, "model.safetensors.index.json")))["weight_map"]
     targets, hidden, layers = discover_targets(args.src, index, cfg, args.first_block, args.last_block)
     moe_layers = {t["layer"] for t in targets if "ffn." in t["suffix"]}
-    print(f"Mode   : {'undo (approximate restore)' if args.undo else 'apply (uncensor)'}")
+    if args.undo:
+        mode = "undo (exact bit-for-bit if backup present)" if args.exact else "undo (exact if backup present, else approximate)"
+    else:
+        mode = "apply (uncensor)"
+    print(f"Mode   : {mode}")
     print(f"Source : {args.src}")
     print(f"Blocks : {args.first_block}..{args.last_block} -> layers {layers[0]}..{layers[-1]} "
           f"({len(moe_layers)} MoE, {len(layers) - len(moe_layers)} dense)")
@@ -354,6 +631,47 @@ def main(argv=None):
     for t in targets:
         by_suffix[t["suffix"]] = by_suffix.get(t["suffix"], 0) + 1
     print("        " + ", ".join(f"{k}: {v}" for k, v in sorted(by_suffix.items())))
+
+    backup = load_original_backup(args.src) if args.undo else None
+    if args.undo and backup is not None:
+        manifest, bin_path = backup
+        if args.check:
+            expected = set()
+            for t in targets:
+                for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
+                    name = f"{t['key']}.{sub}"
+                    if name in index:
+                        expected.add(name)
+            missing = sorted(expected - set(manifest["entries"]))
+            if missing:
+                raise SystemExit(f"error: original backup is incomplete ({len(missing)} entries missing)")
+            print(f"Backup : exact restore data found ({len(manifest['entries'])} raw pieces, "
+                  f"{manifest['size'] / (1024 ** 2):.1f} MiB)")
+            print("Check OK (no files modified; exact bit-for-bit undo available).")
+            return 0
+        return run_exact_undo(args, index, targets, manifest, bin_path)
+    if args.undo and args.exact:
+        raise SystemExit(
+            "error: --exact requested, but no original-tensor backup was found in\n"
+            f"       {os.path.join(args.src, 'uncensored_edit')}\n"
+            "       Create one from the original base quant with --backup-only, e.g.:\n"
+            "       python apply_nemochonk_edit.py --backup-only \\\n"
+            "         --src /path/to/Original-Preview-<quant>-exl3 \\\n"
+            "         --dst /path/to/Uncensored-<quant>-exl3"
+        )
+    if args.undo:
+        print("Backup : NONE found in source/uncensored_edit -> undo will be APPROXIMATE, not bit-exact")
+
+    import torch
+    from safetensors import safe_open
+    from exllamav3.modules.quant.exl3 import LinearEXL3
+    from exllamav3.modules.quant.exl3_lib.quantize import quantize_exl3
+    from exllamav3.version import __version__ as exl3_version
+
+    if not torch.cuda.is_available():
+        raise SystemExit("error: CUDA GPU required (exllamav3's EXL3 kernels are CUDA-only)")
+    device = torch.device(args.device)
+    torch.cuda.set_device(device)
 
     edit_path = ensure_edit_file(args.edit)
     edit_tensors = {}
@@ -430,6 +748,13 @@ def main(argv=None):
         if os.path.isdir(legacy_dir) and not os.listdir(legacy_dir):
             os.rmdir(legacy_dir)
     os.makedirs(art_dir, exist_ok=True)
+    saved_manifest = None
+    if not args.undo and not args.no_save_original:
+        print("Saving original tensor backup for bit-exact undo ...", flush=True)
+        t_bak = time.time()
+        saved_manifest = build_original_backup(art_dir, args.src, index, targets)
+        print(f"Original backup: {saved_manifest['entry_count']} raw pieces, "
+              f"{saved_manifest['size'] / (1024 ** 2):.1f} MiB ({time.time() - t_bak:.1f}s)", flush=True)
     shutil.copy2(edit_path, os.path.join(art_dir, EDIT_FILENAME))
     shutil.copy2(os.path.abspath(__file__), os.path.join(art_dir, os.path.basename(__file__)))
     log_name = "undo_log.txt" if args.undo else "apply_log.txt"
@@ -598,6 +923,13 @@ def main(argv=None):
         "out_scales_mode": args.out_scales,
         "tensors_edited": len(results),
         "tensors_planned": len(targets),
+        "original_backup": (None if saved_manifest is None else {
+            "manifest": ORIGINAL_MANIFEST,
+            "bin": ORIGINAL_BIN,
+            "bytes": saved_manifest["size"],
+            "entries": saved_manifest["entry_count"],
+            "format": BACKUP_FORMAT,
+        }),
         "exllamav3_version": exl3_version,
         "torch_version": torch.__version__,
         "summary": summary,
@@ -629,7 +961,11 @@ def main(argv=None):
             "MTP drafter and all other tensors are unchanged from the source quant.\n\n"
             "Reproduce with uncensored_edit/apply_nemochonk_edit.py and the bundled\n"
             "abliteration_edit.safetensors; per-tensor metrics are in apply_log.txt and applied.json.\n\n"
-            "Sampling recommended by OpenUncensored (Mistral): temperature 1.0, top_p 1.0, min_p 0.005.\n"
+            + ("A raw backup of the original edited tensors is in original_tensors.{bin,json};\n"
+               "run apply_nemochonk_edit.py --undo for a bit-exact restore of the source quant.\n\n"
+               if saved_manifest else
+               "No original-tensor backup was saved (--no-save-original); --undo will be approximate.\n\n")
+            + "Sampling recommended by OpenUncensored (Mistral): temperature 1.0, top_p 1.0, min_p 0.005.\n"
         )
     with open(os.path.join(art_dir, "README.txt"), "w") as f:
         f.write(readme)
