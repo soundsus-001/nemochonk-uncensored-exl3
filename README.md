@@ -1,9 +1,10 @@
-# NemoChonk uncensoring script (any EXL3 quant)
+# NemoChonk edit script (apply / undo, any EXL3 quant)
 
 `apply_nemochonk_edit.py` applies OpenUncensored's directional-ablation edit
 (from `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`) to **any EXL3
 quantization** of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, keeping that
-quant's own bitrates/codebook and leaving everything else byte-identical.
+quant's own bitrates/codebook and leaving everything else byte-identical. It
+can also **undo** the edit (`--undo`) on a quantized uncensored model.
 
 It needs `abliteration_edit.safetensors` (the ~1 MB `B.<block>`/`s.<block>`
 basis file). It looks for that file next to the script first, and only
@@ -36,6 +37,11 @@ python apply_nemochonk_edit.py \
 python apply_nemochonk_edit.py \
   --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
+
+# 3. Undo the edit on a quantized uncensored model (approximate restore)
+python apply_nemochonk_edit.py --undo \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
+  --dst /path/to/NemoChonk-Nano-95B-A7B-Restored-<quant>-exl3
 ```
 
 Takes ~1 minute on an RTX 4060 Ti (72 tensors, ~1 s each; the model copy is
@@ -45,6 +51,7 @@ instant on filesystems with reflink support, otherwise it copies ~50 GB).
 
 | option | meaning |
 |---|---|
+| `--undo` | reverse a previously applied edit (approximate; expects an edited source) |
 | `--edit PATH` | use a specific `abliteration_edit.safetensors` (default: bundled / cwd / HF download) |
 | `--device cuda:N` | GPU used for dequant/requant (default `cuda:0`) |
 | `--min-free-mb N` | abort if the GPU has less than N MiB free (default 2048) |
@@ -52,7 +59,26 @@ instant on filesystems with reflink support, otherwise it copies ~50 GB).
 | `--first-block / --last-block` | block range to edit (default 8..35, as in the reference edit) |
 | `--check` | only validate and print the target list + bitrates; modifies nothing |
 | `--force` | replace `--dst` if it exists |
-| `--allow-source-edited` | bypass the "source already has an applied-edit marker" safeguard |
+| `--allow-source-edited` | bypass the source-state safeguard (apply to an already-edited source, or undo an unmarked one) |
+
+### Undo (`--undo`)
+
+The edit is inverted exactly on unquantized weights:
+
+```
+W = W' + s/(1-s) * B @ B.T @ W'
+```
+
+With `s = 1.15`, the edited 3-dimensional subspace is scaled by
+`1/(1-s) = -6.667`, which amplifies quantization error in those directions.
+The result is a valid quantized base-like model (test run: restored projection
+0.998–1.000 of the original; weight error vs the original quant ~0.7% for
+8 bpw tensors and ~3% for 6 bpw `shared_w2`), but it is **not bit-exact** and
+is slightly noisier than the source quant. If you still have the original
+base quant, use that directly. `--undo` requires an applied-edit marker on the
+source (`uncensored_edit/applied.json` or legacy
+`abliteration_backup/apply_log.txt`); the restored destination is left
+unmarked so the edit can be applied to it again.
 
 ## What it changes
 
@@ -90,11 +116,14 @@ OpenUncensored quant reports ≤ 1.9%).
 
 `<dst>/uncensored_edit/` contains:
 
-- `apply_log.txt` — per-tensor metrics
-- `applied.json` — machine-readable summary + all results + versions
+- `apply_log.txt` / `applied.json` (apply) or `undo_log.txt` / `undone.json` (undo)
+  — per-tensor metrics and machine-readable summary + versions
 - `abliteration_edit.safetensors` — edit file used
 - `apply_nemochonk_edit.py` — script used
 - `README.txt` — short note about what the directory is
+
+For undo, the destination's copied applied-edit marker is removed and only the
+undo artifacts remain, so a restored model can be edited again.
 
 ## Using the result
 
@@ -123,5 +152,6 @@ weights listed above. On a non-EXL3 checkpoint, dequantize those tensors
 (e.g. with `llama.cpp` / PyTorch), apply
 `W <- W - s * B @ B.T @ W` with `W` shaped `[hidden_size, in_features]`
 (PyTorch Linear layout) and `B` in float64, write the result back, and
-re-quantize with the target format. Note the model is Mistral's, so check
-its license terms before redistributing converted quants.
+re-quantize with the target format. To undo on another format, use
+`W <- W + s/(1-s) * B @ B.T @ W` with `s != 1`. Note the model is Mistral's,
+so check its license terms before redistributing converted quants.

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """
-Apply the OpenUncensored directional-ablation edit to any EXL3-quantized
-NemoChonk-Nano-95B-A7B-preview model, preserving the source quantization's
-per-tensor bitrates and codebook.
+Apply (or undo) the OpenUncensored directional-ablation edit to any
+EXL3-quantized NemoChonk-Nano-95B-A7B-preview model, preserving the source
+quantization's per-tensor bitrates and codebook.
 
 Background
 ----------
@@ -26,15 +26,30 @@ the edit can be applied to any EXL3 quantization of the base model
 regardless of its bits-per-weight budget (for example
 turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 on Hugging Face).
 
+Undo (--undo)
+-------------
+The transform is inverted exactly on unquantized weights:
+
+    W = W' + s/(1-s) * B @ B.T @ W'
+
+so a quantized uncensored model can be converted back towards the base
+model ("un-abliterated"). With s = 1.15 the edit subspace is scaled by
+1/(1-s) = -6.667, which amplifies the quantization error in those 3
+directions. The result is an approximation, not a bit-exact copy of the
+original quant: if you still have the source quant, use that instead.
+--undo expects a model carrying the applied-edit marker (or pass
+--allow-source-edited to force it on an unmarked model).
+
 What this script does
 ---------------------
 1. Copies the source EXL3 model directory to a new destination directory
    (reflink when the filesystem supports it; the source is never modified).
 2. For every target tensor: dequantizes the EXL3 trellis with exllamav3,
-   applies the rank-3 edit in float64, requantizes at the tensor's original
-   bitrate and codebook (detected from the stored trellis/marker tensors),
-   verifies the result, and patches suh/svh/trellis/mul1 in place inside the
-   copied safetensors shards (same shapes/dtypes => same byte offsets).
+   applies the rank-3 edit (or its inverse with --undo) in float64,
+   requantizes at the tensor's original bitrate and codebook (detected from
+   the stored trellis/marker tensors), verifies the result, and patches
+   suh/svh/trellis/mul1 in place inside the copied safetensors shards (same
+   shapes/dtypes => same byte offsets).
 3. Writes verification metrics and provenance into <dest>/uncensored_edit/.
 
 Requirements
@@ -47,20 +62,27 @@ Requirements
 
 Usage
 -----
+    # apply the uncensoring edit
     python apply_nemochonk_edit.py \
         --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
         --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
+
+    # undo the edit on a quantized uncensored model (approximate restore)
+    python apply_nemochonk_edit.py --undo \
+        --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
+        --dst /path/to/NemoChonk-Nano-95B-A7B-Restored-<quant>-exl3
 
 The script looks for abliteration_edit.safetensors next to itself or takes
 --edit <path>; if missing it downloads it from
 OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored via huggingface_hub.
 
 Other options:
+    --undo                   reverse the edit instead of applying it
     --device cuda:0          CUDA device used for dequant/requant
     --out-scales auto        auto|always|never (exllamav3 output scales)
     --check                  only validate and list targets; modify nothing
     --force                  allow overwriting an existing --dst directory
-    --allow-source-edited    skip the "source already edited" safeguard
+    --allow-source-edited    skip the source-state safeguard
 """
 from __future__ import annotations
 
@@ -237,7 +259,7 @@ def discover_targets(model_dir: str, index: dict, config: dict, first_block: int
     return targets, hidden, layer_set
 
 
-def check_source(model_dir: str, allow_edited: bool):
+def check_source(model_dir: str, allow_edited: bool, undo: bool = False):
     if not os.path.isdir(model_dir):
         raise SystemExit(f"error: source directory not found: {model_dir}")
     required = ("config.json", "model.safetensors.index.json")
@@ -256,10 +278,23 @@ def check_source(model_dir: str, allow_edited: bool):
             raise SystemExit(f"error: {model_dir} has quant_method={qcfg.get('quant_method')!r}, expected 'exl3'")
     marker = os.path.join(model_dir, "uncensored_edit", MARKER_FILE)
     legacy_marker = os.path.join(model_dir, "abliteration_backup", "apply_log.txt")
-    if (os.path.exists(marker) or os.path.exists(legacy_marker)) and not allow_edited:
+    incomplete = os.path.join(model_dir, "uncensored_edit", "INCOMPLETE.txt")
+    marked = os.path.exists(marker) or os.path.exists(legacy_marker)
+    if os.path.exists(incomplete) and not allow_edited:
+        raise SystemExit(
+            f"error: source {model_dir} is marked INCOMPLETE (a previous run failed or was interrupted).\n"
+            "       It is only partially edited and not a valid model; pass --allow-source-edited to override."
+        )
+    if undo:
+        if not marked and not allow_edited:
+            raise SystemExit(
+                f"error: source {model_dir} has no applied-edit marker; --undo expects an edited model.\n"
+                "       Pass --allow-source-edited to force undo on an unmarked model."
+            )
+    elif marked and not allow_edited:
         raise SystemExit(
             f"error: source {model_dir} already has an applied-edit marker; refusing to apply twice.\n"
-            "       Pass --allow-source-edited only if you know what you are doing."
+            "       Use --undo to reverse an edit, or --allow-source-edited only if you know what you are doing."
         )
     return cfg, qcfg
 
@@ -270,12 +305,14 @@ def check_source(model_dir: str, allow_edited: bool):
 
 def main(argv=None):
     ap = argparse.ArgumentParser(
-        description="Apply the OpenUncensored directional-ablation edit to an EXL3 NemoChonk quant.",
+        description="Apply or undo the OpenUncensored directional-ablation edit on an EXL3 NemoChonk quant.",
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Usage\n-----", 1)[-1] if "Usage\n-----" in __doc__ else None,
     )
-    ap.add_argument("--src", required=True, help="source EXL3 model directory (base/preview NemoChonk quant)")
-    ap.add_argument("--dst", required=True, help="destination directory for the uncensored copy")
+    ap.add_argument("--src", required=True, help="source EXL3 model directory")
+    ap.add_argument("--dst", required=True, help="destination directory for the edited/restored copy")
+    ap.add_argument("--undo", action="store_true",
+                    help="undo a previously applied edit (approximate restore; expects an edited source)")
     ap.add_argument("--edit", default=None, help=f"path to {EDIT_FILENAME} (default: sibling file, else download)")
     ap.add_argument("--device", default="cuda:0", help="CUDA device for dequant/requant (default: cuda:0)")
     ap.add_argument("--out-scales", default="auto", choices=("auto", "always", "never"),
@@ -286,7 +323,8 @@ def main(argv=None):
     ap.add_argument("--force", action="store_true", help="replace --dst if it already exists")
     ap.add_argument("--min-free-mb", type=int, default=2048,
                     help="abort if the chosen GPU has less free VRAM than this (default: 2048)")
-    ap.add_argument("--allow-source-edited", action="store_true", help="do not refuse sources with an applied marker")
+    ap.add_argument("--allow-source-edited", action="store_true",
+                    help="bypass the source-state safeguard (apply to an already-edited source, or undo an unmarked one)")
     ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)  # debugging aid
     args = ap.parse_args(argv)
 
@@ -301,10 +339,11 @@ def main(argv=None):
     device = torch.device(args.device)
     torch.cuda.set_device(device)
 
-    cfg, qcfg = check_source(args.src, args.allow_source_edited)
+    cfg, qcfg = check_source(args.src, args.allow_source_edited, undo=args.undo)
     index = json.load(open(os.path.join(args.src, "model.safetensors.index.json")))["weight_map"]
     targets, hidden, layers = discover_targets(args.src, index, cfg, args.first_block, args.last_block)
     moe_layers = {t["layer"] for t in targets if "ffn." in t["suffix"]}
+    print(f"Mode   : {'undo (approximate restore)' if args.undo else 'apply (uncensor)'}")
     print(f"Source : {args.src}")
     print(f"Blocks : {args.first_block}..{args.last_block} -> layers {layers[0]}..{layers[-1]} "
           f"({len(moe_layers)} MoE, {len(layers) - len(moe_layers)} dense)")
@@ -334,6 +373,12 @@ def main(argv=None):
                 raise SystemExit(f"error: {bk} is not orthonormal (max |B^T B - I| = {ortho:.2e})")
             edit_tensors[block] = (B, s)
     print(f"Edit   : {edit_path} (strength s={sorted({round(v[1], 4) for v in edit_tensors.values()})})")
+    if args.undo:
+        alphas = sorted({round(s / (1.0 - s), 4) for _B, s in edit_tensors.values() if abs(1.0 - s) > 1e-6})
+        bad = [s for _B, s in edit_tensors.values() if abs(1.0 - s) <= 1e-6]
+        if bad:
+            raise SystemExit(f"error: cannot undo edit with s={bad[0]}: transform is not invertible")
+        print(f"Undo   : W = W' + alpha * B @ B.T @ W' with alpha={alphas} (amplifies quant error in span(B))")
 
     if args.check:
         for t in targets:
@@ -374,10 +419,21 @@ def main(argv=None):
     print(f"Copied in {time.time() - t_copy:.1f}s", flush=True)
 
     art_dir = os.path.join(args.dst, "uncensored_edit")
+    if os.path.isdir(art_dir):
+        shutil.rmtree(art_dir)
+    if args.undo:
+        # The destination is restored, no longer an edited model: drop copied markers
+        legacy_dir = os.path.join(args.dst, "abliteration_backup")
+        legacy_marker = os.path.join(legacy_dir, "apply_log.txt")
+        if os.path.exists(legacy_marker):
+            os.remove(legacy_marker)
+        if os.path.isdir(legacy_dir) and not os.listdir(legacy_dir):
+            os.rmdir(legacy_dir)
     os.makedirs(art_dir, exist_ok=True)
     shutil.copy2(edit_path, os.path.join(art_dir, EDIT_FILENAME))
     shutil.copy2(os.path.abspath(__file__), os.path.join(art_dir, os.path.basename(__file__)))
-    log_path = os.path.join(art_dir, "apply_log.txt")
+    log_name = "undo_log.txt" if args.undo else "apply_log.txt"
+    log_path = os.path.join(art_dir, log_name)
     logfh = open(log_path, "a")
 
     started = time.time()
@@ -426,12 +482,20 @@ def main(argv=None):
         del lin
         torch.cuda.empty_cache()
 
-        # Apply W' = W - s * B @ B.T @ W (in exl3 [in, out] orientation)
+        # Apply W' = W - s * B @ B.T @ W, or undo:
+        # W = W' + s/(1-s) * B @ B.T @ W' (in exl3 [in, out] orientation)
         B, s = edit_tensors[block]
         w_old_d = w_old.double()
-        w_new = (w_old_d - s * (w_old_d @ B) @ B.T).float().contiguous()
+        if args.undo:
+            alpha = s / (1.0 - s)
+            w_new = (w_old_d + alpha * (w_old_d @ B) @ B.T).float().contiguous()
+        else:
+            w_new = (w_old_d - s * (w_old_d @ B) @ B.T).float().contiguous()
         proj_old = (B.T @ w_old_d.T).norm().item()  # float64 B^T W_old
-        proj_tgt = (B.T @ w_new.double().T).norm().item()  # should equal |1-s| * proj_old
+        proj_tgt = (B.T @ w_new.double().T).norm().item()  # target projection after edit/undo
+        # Normalize metrics to the ORIGINAL (un-edited) refusal component:
+        # apply: input is original; undo: input is edited, original = input/|1-s|
+        proj_orig = proj_old / abs(1.0 - s) if args.undo else proj_old
 
         w_ref = w_new.clone()
         H_data = {
@@ -482,8 +546,10 @@ def main(argv=None):
         del lin2
         rel_err = ((w_newq - w_ref).norm() / w_ref.norm()).item()
         proj_new = (B.T @ w_newq.double().T).norm().item()
-        retained = proj_new / proj_old  # target: |1 - s| = 0.15
-        proj_err = ((B.T @ (w_newq - w_ref).double().T).norm() / proj_old).item()
+        # apply: fraction of original refusal component retained (target |1-s| = 0.15)
+        # undo : fraction of original refusal component restored (target 1.0)
+        retained = proj_new / proj_orig
+        proj_err = ((B.T @ (w_newq - w_ref).double().T).norm() / proj_orig).item()
         del w_old, w_old_d, w_ref, w_newq
         torch.cuda.empty_cache()
 
@@ -492,27 +558,39 @@ def main(argv=None):
             if sub in out_t:
                 patch_tensor_in_place(shard(sub), f"{key}.{sub}", out_t[sub])
 
-        line = (f"block {block:2d} layer {layer:2d} {suffix:<24} K={str(K):<3} {codebook:<5} "
+        ratio_label = "restored" if args.undo else "retained"
+        line = (f"{'undo ' if args.undo else ''}block {block:2d} layer {layer:2d} {suffix:<24} "
+                f"K={str(K):<3} {codebook:<5} "
                 f"in={in_f:4d} out={out_f:4d} rel_err={rel_err:.4e} proxy={proxy_err:.2e} "
-                f"retained={retained:.5f} proj_err={proj_err:.5f} ({time.time() - t0:.1f}s)")
+                f"{ratio_label}={retained:.5f} proj_err={proj_err:.5f} ({time.time() - t0:.1f}s)")
         log(line, logfh)
-        results.append({
+        res = {
             "block": block, "layer": layer, "key": key, "K": K, "codebook": codebook,
-            "rel_err": rel_err, "proxy_err": proxy_err, "retained": retained, "proj_err": proj_err,
-        })
+            "rel_err": rel_err, "proxy_err": proxy_err, "proj_err": proj_err,
+        }
+        res[ratio_label] = retained
+        results.append(res)
         n_done += 1
 
     elapsed = time.time() - started
     max_proj_err = max(r["proj_err"] for r in results)
-    retained_min = min(r["retained"] for r in results)
-    retained_max = max(r["retained"] for r in results)
-    summary = (f"Done: {len(results)}/{len(targets)} tensors in {elapsed:.1f}s | "
-               f"retained {retained_min:.4f}..{retained_max:.4f} | max proj_err {max_proj_err:.5f} ({100*max_proj_err:.2f}%)")
+    if args.undo:
+        ratio_min = min(r["restored"] for r in results)
+        ratio_max = max(r["restored"] for r in results)
+        summary = (f"Undone: {len(results)}/{len(targets)} tensors in {elapsed:.1f}s | "
+                   f"restored {ratio_min:.4f}..{ratio_max:.4f} (target 1.0) | "
+                   f"max proj_err {max_proj_err:.5f} ({100 * max_proj_err:.2f}% of original component)")
+    else:
+        ratio_min = min(r["retained"] for r in results)
+        ratio_max = max(r["retained"] for r in results)
+        summary = (f"Done: {len(results)}/{len(targets)} tensors in {elapsed:.1f}s | "
+                   f"retained {ratio_min:.4f}..{ratio_max:.4f} | max proj_err {max_proj_err:.5f} ({100 * max_proj_err:.2f}%)")
     log(summary, logfh)
     logfh.close()
 
     marker = {
-        "applied_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
+        "operation": "undo" if args.undo else "apply",
+        "applied_at" if not args.undo else "undone_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "source_model_dir": os.path.abspath(args.src),
         "edit_file": EDIT_FILENAME,
         "strength": 1.15,
@@ -525,20 +603,34 @@ def main(argv=None):
         "summary": summary,
         "results": results,
     }
-    with open(os.path.join(art_dir, MARKER_FILE), "w") as f:
+    marker_name = "undone.json" if args.undo else MARKER_FILE
+    with open(os.path.join(art_dir, marker_name), "w") as f:
         json.dump(marker, f, indent=2)
 
-    readme = (
-        "This directory is an EXL3 quantization of mistralai/NemoChonk-Nano-95B-A7B-Preview\n"
-        "with the OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored directional-ablation\n"
-        "edit applied (W' = W - s * B @ B.T @ W, s = 1.15, blocks 8..35).\n\n"
-        f"Edited tensors: {len(results)} (dense residual writers only: mixer.o_proj,\n"
-        "ffn.shared_w2, ffn.routed_expert_up_proj). Routed experts, vision tower, router,\n"
-        "MTP drafter and all other tensors are unchanged from the source quant.\n\n"
-        "Reproduce with uncensored_edit/apply_nemochonk_edit.py and the bundled\n"
-        "abliteration_edit.safetensors; per-tensor metrics are in apply_log.txt and applied.json.\n\n"
-        "Sampling recommended by OpenUncensored (Mistral): temperature 1.0, top_p 1.0, min_p 0.005.\n"
-    )
+    if args.undo:
+        readme = (
+            "This directory is an EXL3 quantization derived from an uncensored\n"
+            "NemoChonk model with apply_nemochonk_edit.py --undo: the OpenUncensored\n"
+            "directional-ablation edit (W' = W - s * B @ B.T @ W, s = 1.15, blocks 8..35)\n"
+            "was inverted on the 72 dense residual writers:\n\n"
+            f"    W = W' + s/(1-s) * B @ B.T @ W'   ({len(results)} tensors)\n\n"
+            "This is a lossy requantization back to the original bitrates/codebooks; it is\n"
+            "an approximation of the pre-edit quant, not a bit-exact copy. If the original\n"
+            "base quant is available, prefer using that directly.\n\n"
+            "Per-tensor metrics are in undo_log.txt and undone.json.\n"
+        )
+    else:
+        readme = (
+            "This directory is an EXL3 quantization of mistralai/NemoChonk-Nano-95B-A7B-Preview\n"
+            "with the OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored directional-ablation\n"
+            "edit applied (W' = W - s * B @ B.T @ W, s = 1.15, blocks 8..35).\n\n"
+            f"Edited tensors: {len(results)} (dense residual writers only: mixer.o_proj,\n"
+            "ffn.shared_w2, ffn.routed_expert_up_proj). Routed experts, vision tower, router,\n"
+            "MTP drafter and all other tensors are unchanged from the source quant.\n\n"
+            "Reproduce with uncensored_edit/apply_nemochonk_edit.py and the bundled\n"
+            "abliteration_edit.safetensors; per-tensor metrics are in apply_log.txt and applied.json.\n\n"
+            "Sampling recommended by OpenUncensored (Mistral): temperature 1.0, top_p 1.0, min_p 0.005.\n"
+        )
     with open(os.path.join(art_dir, "README.txt"), "w") as f:
         f.write(readme)
     print(f"Artifacts written to {art_dir}/")
