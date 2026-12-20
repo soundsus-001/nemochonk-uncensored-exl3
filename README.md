@@ -110,6 +110,8 @@ sampling `temperature 1.0, top_p 1.0, min_p 0.005` (or create a preset, e.g.
 - `abliteration_edit.safetensors` is redistributed from
   [`OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`](https://huggingface.co/OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored)
   on Hugging Face; the script can also download it from there on demand.
+- EXL3 quantization: [`turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3`](https://huggingface.co/turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3)
+  — example EXL3 quant of the base model that this script can be applied to.
 - Base model: [`mistralai/NemoChonk-Nano-95B-A7B-Preview`](https://huggingface.co/mistralai/NemoChonk-Nano-95B-A7B-Preview)
   (Mistral 5 Ecosystem Open-Weight License). Check its license terms before
   redistributing quants.

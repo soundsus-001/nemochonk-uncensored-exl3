@@ -20,10 +20,11 @@ are, per block:
     model.language_model.layers.<L>.ffn.shared_w2               (MoE layers)
     model.language_model.layers.<L>.ffn.routed_expert_up_proj   (MoE layers)
 
-All routed experts, the vision tower, the router, the MTP drafter and every
+The routed experts, the vision tower, the router, the MTP drafter and every
 other tensor stay byte-identical. Because only dense tensors are touched,
 the edit can be applied to any EXL3 quantization of the base model
-regardless of its bits-per-weight budget.
+regardless of its bits-per-weight budget (for example
+turboderp/NemoChonk-Nano-95B-A7B-Preview-exl3 on Hugging Face).
 
 What this script does
 ---------------------
