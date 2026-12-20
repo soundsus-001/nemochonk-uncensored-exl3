@@ -4,9 +4,26 @@
 (from `OpenUncensored/NemoChonk-Nano-95B-A7B-Uncensored`) to **any EXL3
 quantization** of `mistralai/NemoChonk-Nano-95B-A7B-Preview`, keeping that
 quant's own bitrates/codebook and leaving everything else byte-identical. It
-also saves a ~412 MiB raw backup of the original edited tensors, so `--undo`
-can later restore the model **bit-for-bit** to the original source quant
-(without a GPU).
+also saves a **~412 MiB** raw backup of the original edited tensors, so
+`--undo` can later restore the model **bit-for-bit** to the original source
+quant (without a GPU).
+
+## Edit modes (you must choose one)
+
+Every run requires exactly one of:
+
+- `--in-place` — edit the model directory at `--src` directly. **No model
+  copy.** Changes the 72 target tensors in the existing shard files and adds
+  the ~412 MiB exact-undo backup in `<src>/uncensored_edit/` (skip with
+  `--no-save-original`, but then exact undo is unavailable).
+- `--dst DIR` — copy the whole model directory to `DIR` and edit the copy;
+  the source is untouched. **Costs a full second model copy** (~54 GB for the
+  4.12 bpw NemoChonk) unless the filesystem supports reflink/CoW cloning, in
+  which case the copy is instant and mostly shared; plus the ~412 MiB backup
+  inside `DIR/uncensored_edit/`.
+
+The script exits with an error if neither `--in-place` nor `--dst` is given
+(or if both are given). Undo uses the same choice.
 
 It needs `abliteration_edit.safetensors` (the ~1 MB `B.<block>`/`s.<block>`
 basis file). It looks for that file next to the script first, and only
@@ -33,19 +50,23 @@ downloads it from Hugging Face if it is missing. To share, send this folder
 
 ```bash
 # 1. Sanity check: validates the model + edit file and lists the 72 target tensors
-python apply_nemochonk_edit.py \
-  --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
-  --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
-  --check
+python apply_nemochonk_edit.py --check --in-place \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3
 
-# 2. Apply the edit (copies the model tree first; source never modified).
-#    Also writes original_tensors.{bin,json} (~412 MiB) for exact undo.
+# 2a. Apply the edit IN PLACE (no model copy; writes ~412 MiB exact-undo backup)
+python apply_nemochonk_edit.py --in-place \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3
+
+# 2b. Apply the edit to a COPY (source untouched; full copy ~54 GB unless reflink)
 python apply_nemochonk_edit.py \
   --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 
-# 3. Undo the edit -> bit-for-bit identical to the original source quant
-#    (uses the backup; ~5 s, no GPU)
+# 3a. Undo IN PLACE -> bit-for-bit original; no copy, no GPU (~5 s)
+python apply_nemochonk_edit.py --undo --in-place \
+  --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
+
+# 3b. Undo into a separate copy (copy cost as above; no GPU)
 python apply_nemochonk_edit.py --undo \
   --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Restored-<quant>-exl3
@@ -56,14 +77,18 @@ python apply_nemochonk_edit.py --backup-only \
   --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 ```
 
-Apply takes ~1 minute on an RTX 4060 Ti (72 tensors, ~1 s each; the model copy
-is instant on filesystems with reflink support, otherwise it copies ~50 GB).
-Exact undo only patches the saved raw bytes (~432 MB) and takes ~5 s.
+Apply takes ~1 minute on an RTX 4060 Ti (72 tensors, ~1 s each). In-place
+mode edits the existing shards directly (extra disk: ~412 MiB backup). Copy
+mode additionally copies the model tree (~54 GB on a normal filesystem;
+instant and mostly CoW-shared on reflink filesystems). Exact undo only patches
+the saved raw bytes (~432 MB) and takes ~5 s.
 
 ### Options
 
 | option | meaning |
 |---|---|
+| `--in-place` | **required choice**: edit `--src` directly, no model copy (adds ~412 MiB backup unless `--no-save-original`) |
+| `--dst DIR` | **required choice** (alternative to `--in-place`): copy model to `DIR` and edit the copy (source untouched) |
 | `--undo` | reverse the edit; bit-exact if the backup is present, else approximate fallback |
 | `--exact` | with `--undo`: require the backup (error instead of approximate fallback) |
 | `--no-save-original` | apply: don't save the ~412 MiB exact-undo backup |
@@ -74,7 +99,7 @@ Exact undo only patches the saved raw bytes (~432 MB) and takes ~5 s.
 | `--out-scales auto\|always\|never` | exllamav3 output-channel scaling for the requantization (default `auto`) |
 | `--first-block / --last-block` | block range to edit (default 8..35, as in the reference edit) |
 | `--check` | only validate/print targets and whether exact undo is available; modifies nothing |
-| `--force` | replace `--dst` if it exists |
+| `--force` | replace `--dst` if it exists (copy mode only) |
 | `--allow-source-edited` | bypass the source-state safeguard (apply to an already-edited source, or undo an unmarked one) |
 
 ### Undo (`--undo`)
@@ -82,14 +107,16 @@ Exact undo only patches the saved raw bytes (~432 MB) and takes ~5 s.
 **Exact bit-for-bit (`uncensored_edit/original_tensors.{bin,json}` present):**
 the apply step stores the raw original bytes of all 72 edited tensors (288
 pieces: `suh`/`svh`/`trellis`/`mul1`, 431,733,024 bytes = 411.7 MiB) with a
-per-piece SHA-256 manifest. `--undo` copies the model tree, verifies every
-piece and writes those exact bytes back into the copied shards. Every other
-tensor was already untouched, so all seven `.safetensors` shards come out
-**byte-identical to the original source quant** (verified: `cmp` on all
-shards = identical). No GPU/exllamav3 required. The destination's backup and
-applied-edit marker are removed, and only undo provenance remains, so the
-restored model can be edited again. Note: extra non-weight provenance files
-(e.g. `uncensored_edit/`) still exist in the restored directory.
+per-piece SHA-256 manifest. `--undo` verifies every piece and writes those
+exact bytes back into the shards (in place with `--in-place`, or in a copy
+with `--dst`). Every other tensor was already untouched, so all seven
+`.safetensors` shards come out **byte-identical to the original source
+quant** (verified: `cmp` on all shards = identical). No GPU/exllamav3
+required. The target's backup and applied-edit marker are removed, and only
+undo provenance remains, so the restored model can be edited again. Note:
+extra non-weight provenance files (e.g. `uncensored_edit/`) still exist in
+the restored directory. In `--in-place` undo the backup is consumed; if you
+want to keep the uncensored model, use `--undo --dst` or keep another copy.
 
 **Approximate fallback (no backup):** invert the transform on dequantized
 weights:
@@ -145,7 +172,8 @@ OpenUncensored quant reports ≤ 1.9%).
 
 ## Output / artifacts
 
-`<dst>/uncensored_edit/` contains:
+`<target>/uncensored_edit/` (the `--src` directory for `--in-place`, the
+`--dst` directory for copy mode) contains:
 
 - `apply_log.txt` / `applied.json` (apply) or `undo_log.txt` / `undone.json` (undo)
   — per-tensor metrics and machine-readable summary + versions
@@ -156,12 +184,13 @@ OpenUncensored quant reports ≤ 1.9%).
 - `apply_nemochonk_edit.py` — script used
 - `README.txt` — short note about what the directory is
 
-For undo, the destination's copied applied-edit marker and backup are removed
-and only the undo artifacts remain, so a restored model can be edited again.
+For undo, the target's applied-edit marker and backup are removed and only
+the undo artifacts remain, so a restored model can be edited again.
 
 ## Using the result
 
-The destination directory is a drop-in EXL3 model directory. For NemoChonk in
+The edited/restored model directory (the `--src` directory for `--in-place`, or
+`--dst`) is a drop-in EXL3 model directory. For NemoChonk in
 TabbyAPI, **do not** pass `--prompt-template qwen4.jinja`; the model ships its
 own `chat_template.jinja` (Mistral Tekken format) and TabbyAPI picks it up
 automatically. Use `--tool-format mistral`. OpenUncensored/Mistral recommend

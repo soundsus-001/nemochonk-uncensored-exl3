@@ -53,16 +53,21 @@ Two modes:
 
 What this script does
 ---------------------
-1. Copies the source EXL3 model directory to a new destination directory
-   (reflink when the filesystem supports it; the source is never modified).
+1. You must choose the edit mode explicitly:
+     --in-place   edit the source model directory directly (NO model copy; the
+                  default apply still writes the ~412 MiB exact-undo backup
+                  into <model>/uncensored_edit/ unless --no-save-original)
+     --dst DIR    copy the model tree to DIR first (full copy unless the
+                  filesystem supports reflink) and edit the copy; source
+                  untouched
 2. For every target tensor: dequantizes the EXL3 trellis with exllamav3,
    applies the rank-3 edit in float64, requantizes at the tensor's original
    bitrate and codebook (detected from the stored trellis/marker tensors),
    verifies the result, and patches suh/svh/trellis/mul1 in place inside the
-   copied safetensors shards (same shapes/dtypes => same byte offsets).
+   target safetensors shards (same shapes/dtypes => same byte offsets).
    Before patching, the exact original bytes of those tensors are saved in
    original_tensors.bin + original_tensors.json for bit-exact undo.
-3. Writes verification metrics and provenance into <dest>/uncensored_edit/.
+3. Writes verification metrics and provenance into <target>/uncensored_edit/.
 
 Requirements
 ------------
@@ -72,23 +77,37 @@ Requirements
   should be loaded on that GPU.
 - Bit-exact undo (backup present) and --backup-only: pure Python, no GPU
   and no exllamav3 needed.
+- Disk: --in-place only needs the ~412 MiB backup (omit with
+  --no-save-original); --dst DIR needs a full second model copy (~54 GB for
+  the 4.12 bpw NemoChonk) unless the filesystem supports reflink/CoW cloning.
 
 Usage
 -----
-    # apply the uncensoring edit (saves exact-undo backup, ~412 MiB)
+    # apply IN PLACE (no model copy; writes ~412 MiB backup for exact undo)
+    python apply_nemochonk_edit.py --in-place \
+        --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3
+
+    # apply to a COPY (source untouched; ~54 GB extra unless reflink)
     python apply_nemochonk_edit.py \
         --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
         --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
 
-    # bit-exact undo (uses the backup saved during apply)
+    # undo IN PLACE (bit-exact via backup, no copy, no GPU)
+    python apply_nemochonk_edit.py --undo --in-place \
+        --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
+
+    # undo into a separate restored copy
     python apply_nemochonk_edit.py --undo \
         --src /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3 \
         --dst /path/to/NemoChonk-Nano-95B-A7B-Restored-<quant>-exl3
 
-    # attach an exact-undo backup to an edited model created by an older run
+    # attach an exact-undo backup to an edited model made by an older run
     python apply_nemochonk_edit.py --backup-only \
         --src /path/to/NemoChonk-Nano-95B-A7B-Preview-<quant>-exl3 \
         --dst /path/to/NemoChonk-Nano-95B-A7B-Uncensored-<quant>-exl3
+
+You must pass exactly one of --in-place or --dst. The script exits with an
+error if neither is given.
 
 The script looks for abliteration_edit.safetensors next to itself or takes
 --edit <path>; if missing it downloads it from
@@ -204,7 +223,19 @@ def torch_uint8():
     return torch.uint8
 
 
-def copy_model_tree(src: str, dst: str, force: bool):
+def tree_size_bytes(path: str) -> int:
+    total = 0
+    for root, _dirs, files in os.walk(path):
+        for name in files:
+            try:
+                total += os.path.getsize(os.path.join(root, name))
+            except OSError:
+                pass
+    return total
+
+
+def copy_model_tree(src: str, dst: str, force: bool) -> str:
+    """Copy src to dst; returns 'reflink' if CoW cloning succeeded, else 'copy'."""
     if os.path.abspath(src) == os.path.abspath(dst):
         raise SystemExit("error: --src and --dst must be different directories")
     if os.path.exists(dst):
@@ -212,21 +243,54 @@ def copy_model_tree(src: str, dst: str, force: bool):
             raise SystemExit(f"error: destination exists: {dst} (use --force to replace it)")
         shutil.rmtree(dst)
     os.makedirs(os.path.dirname(os.path.abspath(dst)), exist_ok=True)
-    # Prefer cp --reflink=auto (instant copy on btrfs/xfs, normal copy elsewhere).
-    # Reflinked files copy-on-write, so patching the copy never touches the source.
+    # Try reflink-only first so we can honestly report whether the destination
+    # is copy-on-write (near-zero extra disk) or a full duplicate copy.
     if shutil.which("cp"):
+        rc = subprocess.run(
+            ["cp", "-a", "--reflink=always", src, dst],
+            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+        )
+        if rc.returncode == 0:
+            return "reflink"
+        if os.path.exists(dst):
+            shutil.rmtree(dst, ignore_errors=True)
         rc = subprocess.run(
             ["cp", "-a", "--reflink=auto", src, dst],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
         )
         if rc.returncode == 0:
-            return
+            return "copy"
         err = rc.stderr.decode(errors="replace")
         if os.path.exists(dst):
             shutil.rmtree(dst, ignore_errors=True)
         print(f"warning: 'cp -a --reflink=auto' failed ({err.strip()}); falling back to shutil.copytree",
               file=sys.stderr, flush=True)
     shutil.copytree(src, dst, symlinks=True, copy_function=shutil.copy2)
+    return "copy"
+
+
+def prepare_target(args, in_place: bool) -> str:
+    """Return target model dir; edit src in place or copy to args.dst."""
+    global _DST_FOR_ERROR_REPORT
+    if in_place:
+        target = args.src
+        print(f"Target : {target} (IN PLACE; source model is modified, no copy made)", flush=True)
+        _DST_FOR_ERROR_REPORT = target
+        return target
+    target = args.dst
+    src_size = tree_size_bytes(args.src)
+    print(f"Target : separate copy at {target} (source untouched)", flush=True)
+    print(f"Copying model tree ({src_size / (1024 ** 3):.1f} GiB) ...", flush=True)
+    _DST_FOR_ERROR_REPORT = target
+    t0 = time.time()
+    method = copy_model_tree(args.src, target, args.force)
+    if method == "reflink":
+        print(f"Copied in {time.time() - t0:.1f}s using reflink (CoW): no full duplicate; "
+              "only changed blocks consume extra disk.", flush=True)
+    else:
+        print(f"Copied in {time.time() - t0:.1f}s as a FULL copy: "
+              f"~{src_size / (1024 ** 3):.1f} GiB extra disk.", flush=True)
+    return target
 
 
 def ensure_edit_file(path_arg: str | None) -> str:
@@ -403,23 +467,8 @@ def run_exact_undo(args, index, targets, manifest, bin_path):
 
     print(f"Backup : {len(entries)} raw tensor pieces ({manifest['size'] / (1024 ** 2):.1f} MiB) "
           f"-> exact bit-for-bit restore")
-    print(f"Copying model tree to {args.dst} ...", flush=True)
-    global _DST_FOR_ERROR_REPORT
-    _DST_FOR_ERROR_REPORT = args.dst
-    t_copy = time.time()
-    copy_model_tree(args.src, args.dst, args.force)
-    print(f"Copied in {time.time() - t_copy:.1f}s", flush=True)
-
-    art_dir = os.path.join(args.dst, "uncensored_edit")
-    if os.path.isdir(art_dir):
-        shutil.rmtree(art_dir)
-    legacy_dir = os.path.join(args.dst, "abliteration_backup")
-    legacy_marker = os.path.join(legacy_dir, "apply_log.txt")
-    if os.path.exists(legacy_marker):
-        os.remove(legacy_marker)
-    if os.path.isdir(legacy_dir) and not os.listdir(legacy_dir):
-        os.rmdir(legacy_dir)
-    os.makedirs(art_dir, exist_ok=True)
+    in_place = args.in_place
+    target_dir = prepare_target(args, in_place)
 
     started = time.time()
     results = []
@@ -444,7 +493,7 @@ def run_exact_undo(args, index, targets, manifest, bin_path):
                 sha = hashlib.sha256(raw).hexdigest()
                 if sha != info["sha256"]:
                     raise SystemExit(f"error: backup checksum mismatch for {name}")
-                shard_path = os.path.join(args.dst, index[name])
+                shard_path = os.path.join(target_dir, index[name])
                 patch_tensor_bytes_in_place(shard_path, name, raw)
                 sub_hashes[sub] = sha
                 pieces += 1
@@ -464,6 +513,18 @@ def run_exact_undo(args, index, targets, manifest, bin_path):
     summary = (f"Exact undo: {len(results)}/{len(targets)} tensors, {len(expected)} raw pieces, "
                f"{total_bytes} bytes restored in {elapsed:.1f}s | bit-for-bit original bytes")
     print(summary, flush=True)
+
+    # Restore succeeded: now drop the backup/marker from the target and write undo artifacts.
+    art_dir = os.path.join(target_dir, "uncensored_edit")
+    if os.path.isdir(art_dir):
+        shutil.rmtree(art_dir)
+    legacy_dir = os.path.join(target_dir, "abliteration_backup")
+    legacy_marker = os.path.join(legacy_dir, "apply_log.txt")
+    if os.path.exists(legacy_marker):
+        os.remove(legacy_marker)
+    if os.path.isdir(legacy_dir) and not os.listdir(legacy_dir):
+        os.rmdir(legacy_dir)
+    os.makedirs(art_dir, exist_ok=True)
     with open(os.path.join(art_dir, "undo_log.txt"), "w") as f:
         f.write("\n".join(log_lines + [summary]) + "\n")
 
@@ -482,6 +543,8 @@ def run_exact_undo(args, index, targets, manifest, bin_path):
         "operation": "undo-exact",
         "undone_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "source_model_dir": os.path.abspath(args.src),
+        "target_model_dir": os.path.abspath(target_dir),
+        "in_place": bool(args.in_place),
         "exact": True,
         "backup_format": BACKUP_FORMAT,
         "tensors_edited": len(results),
@@ -556,17 +619,21 @@ def main(argv=None):
         formatter_class=argparse.RawDescriptionHelpFormatter,
         epilog=__doc__.split("Usage\n-----", 1)[-1] if "Usage\n-----" in __doc__ else None,
     )
-    ap.add_argument("--src", required=True, help="source EXL3 model directory")
-    ap.add_argument("--dst", required=True, help="destination directory for the edited/restored copy")
+    ap.add_argument("--src", required=True, help="EXL3 model directory to edit")
+    ap.add_argument("--in-place", action="store_true",
+                    help="REQUIRED CHOICE (alternative to --dst): edit --src directly in place; no model copy")
+    ap.add_argument("--dst", default=None,
+                    help="REQUIRED CHOICE (alternative to --in-place): write a separate copy to this new directory "
+                         "(full copy unless the filesystem supports reflink) and edit the copy; source untouched")
     ap.add_argument("--undo", action="store_true",
                     help="undo a previously applied edit (bit-exact if original backup is present, else approximate)")
     ap.add_argument("--exact", action="store_true",
                     help="with --undo: require the original-tensor backup (bit-exact); error if it is missing")
     ap.add_argument("--no-save-original", action="store_true",
-                    help="apply: do not save the raw original tensors needed for bit-exact undo (~430 MiB)")
+                    help="apply: do not save the ~412 MiB original-tensor backup (exact undo unavailable)")
     ap.add_argument("--backup-only", action="store_true",
                     help="create original-tensor backup in edited model --dst from original base --src "
-                         "(no GPU, no weight changes)")
+                         "(no GPU, no weight changes; requires --dst)")
     ap.add_argument("--edit", default=None, help=f"path to {EDIT_FILENAME} (default: sibling file, else download)")
     ap.add_argument("--device", default="cuda:0", help="CUDA device for dequant/requant (default: cuda:0)")
     ap.add_argument("--out-scales", default="auto", choices=("auto", "always", "never"),
@@ -574,7 +641,7 @@ def main(argv=None):
     ap.add_argument("--first-block", type=int, default=DEFAULT_BLOCKS[0], help="first edited block (default: 8)")
     ap.add_argument("--last-block", type=int, default=DEFAULT_BLOCKS[1], help="last edited block (default: 35)")
     ap.add_argument("--check", action="store_true", help="validate inputs and list target tensors; do not modify")
-    ap.add_argument("--force", action="store_true", help="replace --dst if it already exists")
+    ap.add_argument("--force", action="store_true", help="replace --dst if it already exists (only with --dst)")
     ap.add_argument("--min-free-mb", type=int, default=2048,
                     help="abort if the chosen GPU has less free VRAM than this (default: 2048)")
     ap.add_argument("--allow-source-edited", action="store_true",
@@ -582,7 +649,21 @@ def main(argv=None):
     ap.add_argument("--limit", type=int, default=0, help=argparse.SUPPRESS)  # debugging aid
     args = ap.parse_args(argv)
 
+    if args.in_place and args.dst:
+        raise SystemExit("error: choose exactly one of --in-place or --dst DIR (not both)")
+    if not args.in_place and not args.dst:
+        raise SystemExit(
+            "error: you must choose how to edit the model:\n"
+            "       --in-place        edit --src directly (no model copy; ~412 MiB backup unless --no-save-original)\n"
+            "       --dst DIR         copy the model to DIR and edit the copy (source untouched)"
+        )
+    in_place = args.in_place
+
     if args.backup_only:
+        if not args.dst:
+            raise SystemExit("error: --backup-only requires --dst <edited_model_dir> (and --src <original_base_dir>)")
+        if args.in_place:
+            raise SystemExit("error: --backup-only cannot be combined with --in-place")
         base, edited = args.src, args.dst
         for name in ("config.json", "model.safetensors.index.json"):
             if not os.path.isfile(os.path.join(base, name)):
@@ -729,19 +810,23 @@ def main(argv=None):
             "       or lower --min-free-mb if you are sure there is enough headroom."
         )
 
-    print(f"Copying model tree to {args.dst} ...", flush=True)
-    global _DST_FOR_ERROR_REPORT
-    _DST_FOR_ERROR_REPORT = args.dst
-    t_copy = time.time()
-    copy_model_tree(args.src, args.dst, args.force)
-    print(f"Copied in {time.time() - t_copy:.1f}s", flush=True)
+    in_place_target = args.in_place
+    target_dir = prepare_target(args, in_place_target)
+    if in_place_target:
+        if not args.undo and not args.no_save_original:
+            print("Storage: editing in place, but a ~412 MiB exact-undo backup is written to "
+                  f"{os.path.join(target_dir, 'uncensored_edit')} (use --no-save-original to skip).",
+                  flush=True)
+        else:
+            print("Storage: no model copy is made; only the target weights/artifacts are rewritten.",
+                  flush=True)
 
-    art_dir = os.path.join(args.dst, "uncensored_edit")
+    art_dir = os.path.join(target_dir, "uncensored_edit")
     if os.path.isdir(art_dir):
         shutil.rmtree(art_dir)
     if args.undo:
-        # The destination is restored, no longer an edited model: drop copied markers
-        legacy_dir = os.path.join(args.dst, "abliteration_backup")
+        # The target is restored, no longer an edited model: drop copied markers
+        legacy_dir = os.path.join(target_dir, "abliteration_backup")
         legacy_marker = os.path.join(legacy_dir, "apply_log.txt")
         if os.path.exists(legacy_marker):
             os.remove(legacy_marker)
@@ -771,7 +856,7 @@ def main(argv=None):
         t0 = time.time()
 
         def shard(sub):
-            return os.path.join(args.dst, index[f"{key}.{sub}"])
+            return os.path.join(target_dir, index[f"{key}.{sub}"])
 
         tensors = {}
         for sub in CORE_SUBKEYS + MARKER_SUBKEYS:
@@ -917,6 +1002,8 @@ def main(argv=None):
         "operation": "undo" if args.undo else "apply",
         "applied_at" if not args.undo else "undone_at": _dt.datetime.now(_dt.timezone.utc).isoformat(timespec="seconds"),
         "source_model_dir": os.path.abspath(args.src),
+        "target_model_dir": os.path.abspath(target_dir),
+        "in_place": bool(args.in_place),
         "edit_file": EDIT_FILENAME,
         "strength": 1.15,
         "blocks": [args.first_block, args.last_block],
